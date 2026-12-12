@@ -4,6 +4,11 @@ The Sampler polls (once a second by default, NVSTATS_POLL_SECONDS to change)
 in a background thread and publishes an immutable sample. The D-Bus and HTTP front-ends (service/) only read from it,
 so neither needs the other's dependencies (HTTP needs no dbus/GLib).
 
+Idle mode (on by default) lets a host whose GPU sits quiet most of the day rest:
+the sample rate drops to a trickle (NVSTATS_IDLE_SECONDS, 10 s by default) after
+a quiet period and snaps back to the normal rate on the first active sample.
+NVSTATS_IDLE_SECONDS=0 turns the whole thing off.
+
 Sample schema (version 1). Meta: schema, host, seq, ts, version, git_commit.
 Payload: gpu, sys, llm, gpu_procs (+ current_user, can_kill_all when the
 Sampler was built with detect_kill=True). Two views:
@@ -25,7 +30,7 @@ from nvstats_gpu import gpu_sample
 from nvstats_npu import NpuSampler
 from nvstats_poll import gpu_proc_sample, llm_sample, ollama_ps, sys_sample
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SCHEMA = 1
 # Stamped by install.sh from `git rev-parse --short HEAD` (-dirty suffix when
 # the tree differs from HEAD), so clients can show what is actually running.
@@ -39,6 +44,15 @@ POLL_MAX_SECONDS = 10.0
 # refreshes a sample reuses the previous gpu_procs / llm. Only gpu and sys
 # (cheap sysfs / /proc reads) run at the full sample rate.
 SLOW_SECONDS = 1.0
+# Idle mode: trickle interval and the hysteresis band around it. At or below
+# IDLE_BELOW_PCT counts as quiet, above IDLE_ABOVE_PCT counts as working, and
+# the band in between holds the current state so a hovering card cannot make
+# the rate chatter. Quiet for IDLE_AFTER_SECONDS at once -> trickle; waking is
+# immediate. NVSTATS_IDLE_SECONDS sets the trickle and 0 disables the mode.
+IDLE_SECONDS = 10.0
+IDLE_BELOW_PCT = 5.0
+IDLE_ABOVE_PCT = 15.0
+IDLE_AFTER_SECONDS = 120.0
 MINIMAL_PROCS = 5
 # Some processes (browsers, ffmpeg filter graphs) have multi-KB command lines;
 # the minimal view targets a microcontroller with little RAM.
@@ -117,10 +131,97 @@ def poll_seconds_from_env(env=None):
     return max(POLL_MIN_SECONDS, min(POLL_MAX_SECONDS, value))
 
 
+class IdlePolicy:
+    """Decides the sample rate from recent GPU activity.
+
+    Hysteresis keeps a card hovering between the thresholds from making the
+    rate chatter: at or below ``below`` counts as quiet, above ``above`` counts
+    as working, and the band in between holds the current state. Going idle
+    needs ``after`` seconds of continuous quiet; waking is immediate, so a job
+    that starts shows up within one trickle interval. Utilisation we cannot
+    read counts as busy — a GPU we cannot read might be the busy one, and a
+    flaky read then degrades to the classic always-fast behaviour instead of
+    stranding the sampler in the trickle."""
+
+    def __init__(self, poll_seconds, idle_seconds, below_pct, above_pct, after_seconds):
+        self.poll = poll_seconds
+        self.idle_seconds = idle_seconds
+        self.below = below_pct
+        self.above = above_pct
+        self.after = after_seconds
+        self.quiet_since = None
+        self.idle = False
+
+    def update(self, now, util):
+        """Feed one reading (0-100, or None when unreadable); returns the
+        interval to wait before the next sample."""
+        if util is None:
+            self.idle = False
+            self.quiet_since = None
+            return self.poll
+        if util > self.above:
+            self.idle = False
+            self.quiet_since = None
+        elif util <= self.below:
+            if self.quiet_since is None:
+                self.quiet_since = now
+            if now - self.quiet_since >= self.after:
+                self.idle = True
+        # between below and above: hysteresis band, hold the current state
+        return self.idle_seconds if self.idle else self.poll
+
+    def interval(self):
+        """The interval for the current state without feeding a new reading
+        (used when a sample failed): whatever the state calls for."""
+        return self.idle_seconds if self.idle else self.poll
+
+
+def idle_policy_from_env(poll_seconds, env=None):
+    """IdlePolicy from the NVSTATS_IDLE_* environment, or None when idle mode
+    is off (NVSTATS_IDLE_SECONDS=0). Unset values take the IDLE_* defaults
+    above; garbage is ignored with a warning, like NVSTATS_POLL_SECONDS."""
+    env = os.environ if env is None else env
+
+    def num(key, default):
+        raw = (env.get(key) or "").strip()
+        if not raw:
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            log.warning("ignoring %s=%r (not a number)", key, raw)
+            return default
+        if value != value:  # NaN
+            return default
+        return value
+
+    seconds = num("NVSTATS_IDLE_SECONDS", IDLE_SECONDS)
+    if seconds <= 0:
+        return None
+    below = max(0.0, min(100.0, num("NVSTATS_IDLE_BELOW_PCT", IDLE_BELOW_PCT)))
+    above = max(below + 1.0, min(100.0, num("NVSTATS_IDLE_ABOVE_PCT", IDLE_ABOVE_PCT)))
+    after = max(0.0, num("NVSTATS_IDLE_AFTER_SECONDS", IDLE_AFTER_SECONDS))
+    return IdlePolicy(poll_seconds, max(1.0, min(300.0, seconds)), below, above, after)
+
+
+def _activity_of(sample):
+    """The utilisation (0-100) the idle decision keys off: the busiest of GPU
+    and NPU, or None when neither reports a number."""
+    readings = []
+    gpu = (sample.get("gpu") or {}).get("util")
+    if isinstance(gpu, (int, float)):
+        readings.append(float(gpu))
+    npu_util = (sample.get("npu") or {}).get("util")
+    if isinstance(npu_util, (int, float)):
+        readings.append(float(npu_util))
+    return max(readings) if readings else None
+
+
 class Sampler:
     def __init__(self, detect_kill=False, poll_seconds=None):
         self._detect_kill = detect_kill
         self._poll = poll_seconds_from_env() if poll_seconds is None else poll_seconds
+        self._idle_policy = idle_policy_from_env(self._poll)
         self._slow = None  # (llm, procs) from the last heavy refresh
         self._slow_at = 0.0
         self._cond = threading.Condition()
@@ -205,7 +306,32 @@ class Sampler:
                     )
                     self._latest = sample
                     self._cond.notify_all()
-            self._stop.wait(max(0.0, self._poll - (time.monotonic() - started)))
+            interval = self._poll
+            if self._idle_policy is not None:
+                if sample is not None:
+                    was_idle = self._idle_policy.idle
+                    interval = self._idle_policy.update(
+                        time.monotonic(), _activity_of(sample)
+                    )
+                    if self._idle_policy.idle != was_idle:
+                        if self._idle_policy.idle:
+                            log.info(
+                                "GPU quiet: samples slowing to every %gs",
+                                self._idle_policy.idle_seconds,
+                            )
+                        else:
+                            log.info(
+                                "GPU active: samples back to every %gs", self._poll
+                            )
+                else:
+                    interval = self._idle_policy.interval()
+            self._stop.wait(max(0.0, interval - (time.monotonic() - started)))
+
+    @property
+    def idle(self):
+        """True while the poll loop is in its slow trickle (idle mode off ->
+        always False)."""
+        return self._idle_policy is not None and self._idle_policy.idle
 
     def latest(self):
         """The newest published sample (never mutated afterwards), or None
@@ -217,8 +343,10 @@ class Sampler:
         """Block until a sample newer than seq exists; None on timeout."""
         with self._cond:
             self._cond.wait_for(
-                lambda: (self._latest is not None and self._latest["seq"] > seq)
-                or self._stop.is_set(),
+                lambda: (
+                    (self._latest is not None and self._latest["seq"] > seq)
+                    or self._stop.is_set()
+                ),
                 timeout,
             )
             if self._latest is not None and self._latest["seq"] > seq:

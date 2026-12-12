@@ -67,6 +67,10 @@ Settings live in an env file created once and never overwritten unless you pass 
 | `NVSTATS_HTTP_PORT` | `8039` | |
 | `NVSTATS_TOKEN` | unset | if set, `/api/v1/*` require `Authorization: Bearer <token>` |
 | `NVSTATS_POLL_SECONDS` | `1` | sample interval, 0.25-10 s (`./install.sh --poll 0.5`). `gpu` and `sys` follow it; the heavier per-process and LLM data is refreshed at most once a second and reused in between (see below) |
+| `NVSTATS_IDLE_SECONDS` | `10` | idle mode: trickle interval while the GPU is quiet; `0` disables idle mode (see below) |
+| `NVSTATS_IDLE_AFTER_SECONDS` | `120` | how long the GPU must be quiet before the rate drops to the trickle |
+| `NVSTATS_IDLE_BELOW_PCT` | `5` | GPU/NPU utilisation at or below this counts as quiet |
+| `NVSTATS_IDLE_ABOVE_PCT` | `15` | ... above this counts as working (wakes the sampler at once) |
 | `NVSTATS_REDACT_ARGS` | `1` | mask values of secret-looking options (`--api-key`, `--token`, ...) in HTTP responses |
 | `NVSTATS_GPU_INDEX` | `0` | which GPU to report |
 | `NVSTATS_GPU_BACKEND` | auto | `nvidia` or `amd` |
@@ -84,6 +88,10 @@ GPU tools are optional: `amd-smi`/`nvidia-smi` are used when available (NVIDIA n
 ## Sample rate
 
 By default the daemon samples once a second. `NVSTATS_POLL_SECONDS` (or `./install.sh --poll SECONDS`) changes that, clamped to 0.25-10 s; set it in the env file and restart the service. At a faster rate only the cheap `gpu` and `sys` readings (sysfs and `/proc`) are re-read every sample. The expensive per-process GPU scan, LLM detection and `ollama ps` still run at most once a second, so `gpu_procs` and `llm` repeat their previous values in between. `seq` and `ts` still advance on every sample. Measured on a Strix Halo box a full sample is about 50 ms of CPU, so 0.5 s adds only a few percent of one core. Hardware sensors such as temperature and power typically refresh every few hundred ms, so going below 0.25 s would add nothing.
+
+### Idle mode (on by default)
+
+A host whose GPU sits quiet most of the day should not sample at full rate for nothing. After `NVSTATS_IDLE_AFTER_SECONDS` (120 s by default) of the GPU staying quiet — utilisation at or below `NVSTATS_IDLE_BELOW_PCT` (5), CPU load does not count and neither does a model server sitting loaded-but-idle — the sample rate drops to a trickle (`NVSTATS_IDLE_SECONDS`, 10 s). The first sample above `NVSTATS_IDLE_ABOVE_PCT` (15) snaps it back to the normal rate, so a job that starts shows up within one trickle interval. The band between the two thresholds holds the current state (hysteresis), so a card hovering around the thresholds cannot make the rate chatter. Utilisation that cannot be read counts as busy: a GPU we cannot read might be the busy one, and a flaky read then degrades to the classic always-fast behaviour instead of stranding the sampler in the trickle. `NVSTATS_IDLE_SECONDS=0` turns the whole thing off. The state is visible in the log (`GPU quiet: samples slowing to every 10s` / `GPU active: samples back to every 1s`) and via the `idle` flag on the `Sampler`.
 
 ## Optional cross-user GPU process data
 
