@@ -115,12 +115,71 @@ def _find(name, argv):
     return None
 
 
+# Model-file extensions that mark a process as AI-related even when its
+# engine name is unknown: llama.cpp family, Basalt NVFP4 packs, llamafile,
+# ComfyUI/ACE-Step checkpoints, whisper.cpp, TensorRT graphs, MLX, ONNX.
+# Deliberately excluded: .pkl .sft .h5 .tflite .mlmodel (generic or not used
+# on these Linux boxes). `.bin` is the noisiest (whisper.cpp needs it,
+# firmware tools use it too) — first candidate to cut if it gets noisy.
+MODEL_EXTENSIONS = (
+    ".gguf",
+    ".ggml",
+    ".basalt",
+    ".llamafile",
+    ".safetensors",
+    ".onnx",
+    ".ckpt",
+    ".pt",
+    ".pth",
+    ".bin",
+    ".engine",
+    ".plan",
+    ".mlx",
+)
+
+# Standard model/serving flags: their mere presence is signal enough for the
+# catch-all "other" card (owner decision 2026-12-14: false positives are
+# acceptable, missed engines are not).
+MODEL_FLAGS = ("--model", "--model-path", "--model-id", "--engine-bin")
+
+# Subcommands of the unified llama.cpp v1.0 `llama` binary.
+LLAMA_SUBCOMMANDS = ("serve", "cli", "run", "bench", "perplexity", "mtmd", "embedding")
+
+
+def _lemonade_backend(path):
+    """Backend name if `path` is a Lemonade-managed backend binary, else None.
+
+    Lemonade installs every backend under <data-dir>/lemonade/bin/<backend>/<device>/
+    (system: /var/lib/lemonade/..., user: ~/.local/share/lemonade/...). One
+    path rule therefore covers every current and future Lemonade backend
+    (llamacpp, loom, halogen, gufo, ds4, acestep, whispercpp, ...) without
+    naming any of them.
+    """
+    parts = path.split("/")
+    for i, part in enumerate(parts[:-2]):
+        if part == "lemonade" and parts[i + 1] == "bin":
+            backend = parts[i + 2]
+            return backend if backend and not backend.startswith(".") else None
+    return None
+
+
+def _model_signal(argv):
+    """First argv token that names a model file (by extension), else None."""
+    for token in argv:
+        if os.path.basename(token).endswith(MODEL_EXTENSIONS):
+            return token
+    return None
+
+
 def _classify_llm(argv):
-    """Recognize common Linux model-serving launchers from their argv only.
+    """Recognize model-serving processes from their argv only.
 
     Keep this intentionally shallow: do not inspect containers, config files,
-    or desktop-app APIs. The detected launcher must provide a model argument
-    before it is shown as a model process.
+    or desktop-app APIs. Signals are scored in tiers: known engine names give
+    rich per-engine cards; a Lemonade backend install path gives a lemonade
+    card; a model file or standard model flag anywhere in argv is enough for
+    the catch-all "other" card (owner decision 2026-12-14: false positives
+    are acceptable, missed engines are not).
     """
     if not argv:
         return None
@@ -142,6 +201,13 @@ def _classify_llm(argv):
     # Only a serving/chatting instance, not `flm list`/`validate`/`pull`.
     if exe in ("flm", "flm-real") and any(a in ("serve", "run") for a in argv[1:3]):
         return "flm"
+    # llama.cpp v1.0 unified CLI: one `llama` binary, the subcommand decides.
+    # A bare `llama` with no subcommand is just the help screen.
+    if exe == "llama" and len(argv) > 1 and argv[1] in LLAMA_SUBCOMMANDS:
+        return "llama"
+    # Lemonade gateway daemon; its backend children are caught by path below.
+    if exe in ("lemond", "lemonade-server"):
+        return "lemonade"
 
     # Console scripts may appear as argv[0], or as argv[1] when Python is the
     # interpreter. Do not scan arbitrary arguments: an unrelated client may
@@ -165,6 +231,23 @@ def _classify_llm(argv):
         return "vllm"
     if module and module in ("sglang.launch_server", "sglang.srt.server"):
         return "sglang"
+
+    # Lemonade-managed backends live under <data>/lemonade/bin/<backend>/, so
+    # the install path names the engine even when the binary name is unknown
+    # (loom, halogen, gufo, ds4, acestep, whispercpp, ...). The name rules
+    # above win, so a lemonade-installed llama-server keeps its llama card.
+    if _lemonade_backend(argv[0]):
+        return "lemonade"
+
+    # Catch-all for engines nobody has named yet: a model file in argv, or a
+    # standard model/serving flag. These land in the "other" bucket with the
+    # raw argv attached, so an unnamed engine is visible instead of missing.
+    if _model_signal(argv) is not None:
+        return "other"
+    if any(flag in argv for flag in MODEL_FLAGS):
+        return "other"
+    if module and os.path.basename(module).endswith(MODEL_EXTENSIONS):
+        return "other"
     return None
 
 
@@ -197,6 +280,8 @@ def _llm_model(engine, argv):
         return _find("--model-path", argv) or _find("--model", argv)
     if engine == "tgi":
         return _find("--model-id", argv) or _find("--model", argv)
+    if engine == "lemonade":
+        return _find("--model", argv) or _find("-m", argv)
     return None
 
 
@@ -211,6 +296,7 @@ def _is_ollama_owned(argv):
 
 def llm_sample():
     llama, ollama, vllm, sglang, tgi, flm = [], [], [], [], [], []
+    lemonade, other = [], []
     try:
         pids = [p for p in os.listdir("/proc") if p.isdigit()]
     except OSError:
@@ -283,6 +369,15 @@ def llm_sample():
             entry["ctx"] = _find("--ctx-len", argv) or _find("-c", argv)
             entry["type"] = ["npu"]
             flm.append(entry)
+        elif engine == "lemonade":
+            entry["model"] = _llm_model(engine, argv)
+            entry["backend"] = _lemonade_backend(argv[0])
+            entry["port"] = _find("--port", argv)
+            lemonade.append(entry)
+        elif engine == "other":
+            entry["model"] = _model_signal(argv) or _find("--model", argv)
+            entry["port"] = _find("--port", argv)
+            other.append(entry)
     return {
         "llama": llama,
         "ollama": ollama,
@@ -290,6 +385,8 @@ def llm_sample():
         "sglang": sglang,
         "tgi": tgi,
         "flm": flm,
+        "lemonade": lemonade,
+        "other": other,
     }
 
 
