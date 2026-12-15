@@ -20,7 +20,12 @@ The daemon decides everything here -- which processes are cards (a bare
 ``ollama serve`` is not), their category, their resolved ``title``, their
 pinned ``color`` and their parsed runtime ``flags`` -- so clients are
 agnostic renderers that hold no classification, filtering or title logic.
+
+Secrets are masked on the way out: ``build_tasks`` runs every finished card
+through ``redact_card``, so no consumer ever sees a cleartext secret.
 """
+
+from nvstats_core import MASK, is_secret, redact_argv, redact_value
 
 # Per-engine pinned colors and human labels. Unknown engine keys fall back to
 # "other" (gray + "Other AI"); a plain GPU task (no engine) gets color None so
@@ -277,8 +282,40 @@ def build_tasks(llm, procs):
         )
         result.extend(group)
 
-    # TASK 3 HOOK: apply redact_card(card) to every card here, right before
-    # returning, so no client ever sees a cleartext secret in a rendered
-    # field (task.flags, identity fields, process.argv/cmdline). Redaction is
-    # deliberately not implemented in this task.
-    return result
+    # Redaction is applied at the END of construction (see redact_card below)
+    # so no consumer -- the HTTP full view, D-Bus or a minimal view -- ever
+    # receives a cleartext secret.
+    return [redact_card(c) for c in result]
+
+
+def redact_card(card):
+    """Secret-masked copy of a card: `task.flags` values, the identity fields,
+    `process.argv` (element-wise) and `process.cmdline` (rebuilt by joining
+    the redacted argv).
+
+    The keyword list and the mask live in nvstats_core (redact_argv /
+    redact_value); this only decides which card fields get them. The input card
+    is never mutated.
+    """
+    out = dict(card)
+    task = dict(card["task"])
+    # A flag's NAME decides whether its value is a secret: a keyword in the
+    # name masks the value, whatever the value was. A valueless flag
+    # (`--flash-attn`) carries None, which holds no secret, so it stays None.
+    task["flags"] = {
+        k: (MASK if is_secret(k) else v)
+        for k, v in (card["task"].get("flags") or {}).items()
+    }
+    # Identity fields run the same keyword check on the value itself: a model
+    # path carrying `key` is masked, an ordinary path is not.
+    for field in ("model", "backend", "port", "alias"):
+        task[field] = redact_value(task.get(field))
+    out["task"] = task
+    process = dict(card["process"])
+    # Rebuilt from the redacted argv so the two can never disagree and no
+    # cleartext survives in one of them.
+    redacted_argv = redact_argv(card["process"].get("argv") or [])
+    process["argv"] = redacted_argv
+    process["cmdline"] = " ".join(redacted_argv)
+    out["process"] = process
+    return out

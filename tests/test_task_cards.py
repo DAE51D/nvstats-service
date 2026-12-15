@@ -11,6 +11,7 @@ from nvstats_tasks import (
     IDENTITY_FLAGS,
     build_tasks,
     parse_flags,
+    redact_card,
     resolve_title,
 )
 
@@ -85,9 +86,12 @@ class MergeTests(unittest.TestCase):
     def test_merge_keeps_llm_threads_and_gpu_cmdline(self):
         # The GPU-scan process group wins where it has data; `threads` exists
         # only on LLM entries, so the merge must not clobber it with None.
+        # `cmdline` is the exception: Task 3 rebuilds it from the redacted
+        # argv, so it tracks argv rather than whichever scan happened to carry
+        # a string for it (the GPU fixture's argv is ["llama-server"]).
         t = build_tasks({"llama": [LLAMA]}, [GPU])[0]
         self.assertEqual(t["process"]["threads"], 4)
-        self.assertEqual(t["process"]["cmdline"], "…")  # GPU scan's cmdline
+        self.assertEqual(t["process"]["cmdline"], " ".join(t["process"]["argv"]))
         self.assertEqual(t["process"]["cpu_pct"], 2.0)  # GPU scan's cpu wins
 
     def test_lemonade_card_end_to_end(self):
@@ -314,15 +318,130 @@ class SortTests(unittest.TestCase):
         self.assertEqual([t["pid"] for t in tasks], [1, 2])
 
 
+class RedactCardTests(unittest.TestCase):
+    ARGV = ["llama-server", "--api-key", "abc123", "--temp", "0.7"]
+
+    def card(self, **task_over):
+        argv = self.ARGV
+        task = {
+            "category": "llm",
+            "engine": "llama",
+            "title": "llama.cpp [m.gguf]",
+            "model": "m.gguf",
+            "backend": None,
+            "port": "8080",
+            "alias": None,
+            "flags": {},
+        }
+        task.update(task_over)
+        return {
+            "pid": 10,
+            "process": {
+                "name": "llama-server",
+                "user": "u",
+                "unit": None,
+                "cmdline": " ".join(argv),
+                "argv": list(argv),
+                "rss_kb": 100,
+                "threads": 4,
+                "cpu_pct": 1.0,
+            },
+            "gpu": {"pct": None, "vram_kb": None, "types": []},
+            "task": task,
+            "style": {"color": "#4d9fff"},
+        }
+
+    def test_masks_secret_flag_value(self):
+        c = self.card()
+        r = redact_card(c)
+        self.assertIn("--api-key", r["process"]["argv"])
+        self.assertNotIn("abc123", " ".join(r["process"]["argv"]))
+        self.assertEqual(
+            r["process"]["argv"],
+            ["llama-server", "--api-key", "***", "--temp", "0.7"],
+        )
+
+    def test_rebuilds_cmdline_from_redacted_argv(self):
+        r = redact_card(self.card())
+        self.assertNotIn("abc123", r["process"]["cmdline"])
+        self.assertEqual(
+            r["process"]["cmdline"],
+            " ".join(["llama-server", "--api-key", "***", "--temp", "0.7"]),
+        )
+
+    def test_masks_flag_dict_value(self):
+        # The flag's NAME is the signal: a keyword in the name masks the value.
+        # A harmless name and its value are both left alone.
+        c = self.card(flags={"api-key": "abc123", "temp": "0.7", "route": "auth-v2"})
+        r = redact_card(c)
+        self.assertEqual(r["task"]["flags"]["api-key"], "***")
+        self.assertEqual(r["task"]["flags"]["temp"], "0.7")
+        self.assertEqual(r["task"]["flags"]["route"], "auth-v2")
+
+    def test_identity_field_with_keyword_is_masked(self):
+        # Identity fields run the same keyword check as flag names, so a model
+        # path carrying `key` or an alias carrying `api` goes to `***`. The
+        # threat model is deliberately low-effort, so over-masking is the safe
+        # side; `port` carries no keyword and stays readable.
+        c = self.card(model="/models/key-8b.gguf", alias="api-lab")
+        r = redact_card(c)
+        self.assertEqual(r["task"]["model"], "***")
+        self.assertEqual(r["task"]["alias"], "***")
+        self.assertEqual(r["task"]["port"], "8080")
+
+    def test_none_flag_value_survives(self):
+        c = self.card(flags={"flash-attn": None, "check": None})
+        r = redact_card(c)
+        self.assertIsNone(r["task"]["flags"]["flash-attn"])
+        self.assertIsNone(r["task"]["flags"]["check"])
+
+    def test_input_card_is_not_mutated(self):
+        c = self.card(flags={"api-key": "abc123"})
+        redact_card(c)
+        self.assertEqual(c["task"]["flags"]["api-key"], "abc123")
+        self.assertEqual(c["process"]["argv"][2], "abc123")
+
+
+
+    def test_redaction_is_idempotent(self):
+        # Task 4 runs a defensive second pass over already-redacted cards; it
+        # must be a no-op on the mask rather than corrupting it.
+        c = self.card(flags={"api-key": "abc123", "temp": "0.7"},
+                      model="/models/key-8b.gguf")
+        once = redact_card(c)
+        self.assertEqual(redact_card(once), once)
+
 class RedactionHookTests(unittest.TestCase):
+    def test_build_tasks_output_is_redacted_end_to_end(self):
+        # The hook at the end of build_tasks: no consumer (HTTP full view,
+        # D-Bus, minimal view) can see a cleartext secret in a rendered field.
+        argv = ["llama-server", "-m", "m.gguf", "--api-key", "abc123"]
+        entry = dict(LLAMA, argv=argv, cmdline=" ".join(argv))
+        t = build_tasks({"llama": [entry]}, [])[0]
+        self.assertEqual(t["task"]["flags"]["api-key"], "***")
+        self.assertNotIn("abc123", " ".join(t["process"]["argv"]))
+        self.assertNotIn("abc123", t["process"]["cmdline"])
+        self.assertEqual(
+            t["process"]["argv"], ["llama-server", "-m", "m.gguf", "--api-key", "***"]
+        )
+        self.assertIn("--api-key ***", t["process"]["cmdline"])
+
+    def test_gpu_only_card_is_redacted_too(self):
+        argv = ["miner", "--api-token", "abc123"]
+        proc = dict(GPU, pid=11, argv=argv, cmdline=" ".join(argv))
+        t = build_tasks({}, [proc])[0]
+        self.assertEqual(t["task"]["category"], "gpu")
+        self.assertNotIn("abc123", " ".join(t["process"]["argv"]))
+        self.assertEqual(t["process"]["argv"], ["miner", "--api-token", "***"])
+
     def test_card_fields_are_strings_only(self):
-        # Task 3 adds redact_card here; today the contract is that no card
-        # field carries structured or non-string payload.
+        # Today the contract is that no card field carries structured or
+        # non-string payload (None-valued flags excepted).
         argv = ["llama-server", "-m", "m.gguf", "--port", "8080"]
         entry = dict(LLAMA, argv=argv)
         t = build_tasks({"llama": [entry]}, [])[0]
         for value in t["task"]["flags"].values():
-            self.assertIsInstance(value, str)
+            self.assertIsInstance(value, (str, type(None)))
         self.assertIsInstance(t["process"]["cmdline"], str)
 
 

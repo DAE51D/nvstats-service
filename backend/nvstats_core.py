@@ -20,7 +20,6 @@ Sampler was built with detect_kill=True). Two views:
 
 import logging
 import os
-import re
 import socket
 import subprocess
 import threading
@@ -354,9 +353,44 @@ class Sampler:
             return None
 
 
-# --- views ------------------------------------------------------------------
+# --- redaction ---------------------------------------------------------------
 
-_SECRET_FLAG = re.compile(r"key|token|secret|passw|auth|credential", re.I)
+# Owner-supplied keyword list (v2.0.0): a flag or value carrying any of these
+# as a case-insensitive substring is treated as a secret. Deliberately a
+# superset of the old v1.x pattern (key|token|secret|passw|auth|credential)
+# and deliberately low-effort -- a person on their own LAN, miss-some-and-add-
+# later is the accepted trade. Adding a keyword here widens redaction
+# everywhere at once (redact_argv and redact_card both read it).
+SECRET_KEYWORDS = (
+    "user",
+    "password",
+    "token",
+    "jwt",
+    "key",
+    "api",
+    "secret",
+    "credential",
+    "auth",
+    "passw",
+)
+
+MASK = "***"
+
+
+def is_secret(name):
+    """True when a flag name (or a value) carries a SECRET_KEYWORDS substring,
+    case-insensitively. Public because the task-card builder applies the same
+    check to flag names; keep it free of view-specific behavior."""
+    lowered = name.lower()
+    return any(word in lowered for word in SECRET_KEYWORDS)
+
+
+def redact_value(v):
+    """Mask a free-standing value (a flag's value, an identity field) when it
+    carries a secret keyword; non-strings and clean values pass through."""
+    if not isinstance(v, str):
+        return v
+    return MASK if is_secret(v) else v
 
 
 def redact_argv(argv):
@@ -365,15 +399,15 @@ def redact_argv(argv):
     out, mask_next = [], False
     for a in argv:
         if mask_next and not a.startswith("-"):
-            out.append("***")
+            out.append(MASK)
             mask_next = False
             continue
         mask_next = False
         if a.startswith("-"):
             name, eq, _ = a.partition("=")
-            if _SECRET_FLAG.search(name):
+            if is_secret(name):
                 if eq:
-                    out.append(name + "=***")
+                    out.append(name + "=" + MASK)
                 else:
                     out.append(a)
                     mask_next = True
@@ -389,6 +423,8 @@ def _redacted(entry):
         e["cmdline"] = " ".join(e["argv"])
     return e
 
+
+# --- views ------------------------------------------------------------------
 
 META_KEYS = ("schema", "host", "seq", "ts", "version", "git_commit")
 

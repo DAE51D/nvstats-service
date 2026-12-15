@@ -58,6 +58,57 @@ class RedactTests(unittest.TestCase):
         )
 
 
+
+    def test_owner_keyword_list_covers_every_keyword(self):
+        # Owner's list, verbatim: each keyword masks a flag whose name carries
+        # it as a case-insensitive substring.
+        for keyword in (
+            "user",
+            "password",
+            "token",
+            "jwt",
+            "key",
+            "api",
+            "secret",
+            "credential",
+            "auth",
+            "passw",
+        ):
+            with self.subTest(keyword=keyword):
+                self.assertEqual(
+                    core.redact_argv(["srv", f"--{keyword}-flag", "v"]),
+                    ["srv", f"--{keyword}-flag", "***"],
+                )
+
+    def test_keyword_match_is_a_substring_of_the_flag_name(self):
+        self.assertEqual(
+            core.redact_argv(["srv", "--jwt-secret", "v"]),
+            ["srv", "--jwt-secret", "***"],
+        )
+        self.assertEqual(
+            core.redact_argv(["srv", "--Auth", "v"]),
+            ["srv", "--Auth", "***"],
+        )
+
+    def test_non_secret_flag_value_is_untouched(self):
+        self.assertEqual(
+            core.redact_argv(["srv", "--temp", "0.7"]),
+            ["srv", "--temp", "0.7"],
+        )
+
+    def test_redact_value_masks_keyword_bearing_values(self):
+        self.assertEqual(core.redact_value("/models/key-8b.gguf"), "***")
+        self.assertEqual(core.redact_value("/models/llama.gguf"), "/models/llama.gguf")
+        self.assertEqual(core.redact_value(None), None)
+
+    def test_user_flag_is_now_masked(self):
+        # `user` joined the list in v2.0.0: a username on a flag counts as
+        # sensitive, even though v1.x left it readable.
+        self.assertEqual(
+            core.redact_argv(["srv", "--user", "alice"]),
+            ["srv", "--user", "***"],
+        )
+
 class ViewTests(unittest.TestCase):
     def test_minimal_is_small_and_sorted(self):
         v = core.view_minimal(SAMPLE)
