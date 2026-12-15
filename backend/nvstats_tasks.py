@@ -277,8 +277,10 @@ def build_tasks(llm, procs):
             cards[pid] = _from_llm_entry(entry)
     # Coalesce duplicate GPU-scan rows for the same pid BEFORE the merge: the
     # sampler appends NPU rows after GPU rows, so a pid using both devices can
-    # appear twice in `procs`. Merge device types and keep the higher vram so
-    # no device marker or measurement is lost.
+    # appear twice in `procs`. Each measurement merges independently so no
+    # reading is lost: device types are unioned, vram keeps the higher, and
+    # utilization keeps the non-null reading (a row with a missing reading
+    # never discards the only available one).
     gpu_by_pid = {}
     for proc in procs or []:
         pid = proc["pid"]
@@ -288,14 +290,19 @@ def build_tasks(llm, procs):
         if existing is None:
             gpu_by_pid[pid] = proc
         else:
-            # Union the device types; keep the higher vram.
+            # Union the device types.
             types = list(existing.get("type") or [])
             types += [t for t in (proc.get("type") or []) if t not in types]
             merged = dict(existing)
             merged["type"] = types
+            # vram: keep the higher reading.
             if (proc.get("vram_kb") or 0) > (existing.get("vram_kb") or 0):
                 merged["vram_kb"] = proc["vram_kb"]
-                merged["gpu_pct"] = proc.get("gpu_pct", existing.get("gpu_pct"))
+            # utilization: keep the non-null reading, independent of vram, so a
+            # higher-vram row with a missing/zero reading cannot discard the
+            # only available (or an active device's) utilization.
+            if existing.get("gpu_pct") is None and proc.get("gpu_pct") is not None:
+                merged["gpu_pct"] = proc["gpu_pct"]
             gpu_by_pid[pid] = merged
     procs = list(gpu_by_pid.values())
     by_pid = {p["pid"]: p for p in procs}

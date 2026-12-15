@@ -551,6 +551,53 @@ class TitleRedactionAndNpuMerge(unittest.TestCase):
         self.assertIn("npu", t["gpu"]["types"])
         self.assertEqual(t["gpu"]["vram_kb"], 100)  # higher vram kept
 
+    def test_coalesce_keeps_utilization_independent_of_vram(self):
+        # Copilot review fix: a higher-vram row with a MISSING utilization must
+        # not discard the only available reading from a lower-vram row.
+        gpu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["compute"],
+            "vram_kb": 100,
+            "gpu_pct": None,
+        }
+        npu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["npu"],
+            "vram_kb": 50,
+            "gpu_pct": 100.0,
+        }
+        t = build_tasks({}, [gpu_row, npu_row])[0]
+        self.assertEqual(t["gpu"]["vram_kb"], 100)  # higher vram still wins
+        self.assertEqual(t["gpu"]["pct"], 100.0)  # but the reading survives
+
+    def test_coalesce_zero_vram_row_does_not_overwrite_active_utilization(self):
+        # Copilot review fix: a higher-vram row reporting ZERO utilization must
+        # not overwrite an active device's reading. Zero is a real reading, so
+        # it is kept when present; a None (missing) reading is what gets filled.
+        gpu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["compute"],
+            "vram_kb": 10,
+            "gpu_pct": 80.0,
+        }
+        npu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["npu"],
+            "vram_kb": 99,
+            "gpu_pct": 0.0,
+        }
+        t = build_tasks({}, [gpu_row, npu_row])[0]
+        self.assertEqual(t["gpu"]["vram_kb"], 99)  # higher vram wins
+        self.assertEqual(t["gpu"]["pct"], 80.0)  # active reading preserved
+
 
 if __name__ == "__main__":
     unittest.main()
