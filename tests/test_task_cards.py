@@ -1,0 +1,322 @@
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
+
+from nvstats_tasks import (
+    ENGINE_COLORS,
+    ENGINE_LABELS,
+    FLAG_ALIASES,
+    IDENTITY_FLAGS,
+    build_tasks,
+    parse_flags,
+    resolve_title,
+)
+
+LLAMA = {
+    "pid": 10,
+    "engine": "llama",
+    "name": "llama-server",
+    "user": "u",
+    "unit": None,
+    "cmdline": "llama-server -m m.gguf",
+    "argv": ["llama-server", "-m", "m.gguf"],
+    "rss_kb": 100,
+    "threads": 4,
+    "cpu_pct": 1.0,
+    "gpu_pct": None,
+    "vram_kb": None,
+    "type": [],
+    "model": "m.gguf",
+    "port": "8080",
+    "alias": None,
+    "backend": None,
+}
+GPU = {
+    "pid": 10,
+    "name": "llama-server",
+    "user": "u",
+    "unit": None,
+    "cmdline": "…",
+    "argv": ["llama-server"],
+    "type": ["compute"],
+    "gpu_pct": 42.0,
+    "vram_kb": 1024,
+    "cpu_pct": 2.0,
+    "rss_kb": 100,
+}
+
+
+class MergeTests(unittest.TestCase):
+    def test_merge_llm_wins_task_gpu_wins_numbers(self):
+        tasks = build_tasks({"llama": [LLAMA]}, [GPU])
+        self.assertEqual(len(tasks), 1)
+        t = tasks[0]
+        self.assertEqual(t["task"]["engine"], "llama")  # from LLM entry
+        self.assertEqual(t["gpu"]["pct"], 42.0)  # from GPU scan
+        self.assertEqual(t["gpu"]["vram_kb"], 1024)
+        self.assertEqual(t["task"]["category"], "llm")
+
+    def test_gpu_only_task(self):
+        tasks = build_tasks({}, [GPU])
+        t = tasks[0]
+        self.assertEqual(t["task"]["category"], "gpu")
+        self.assertIsNone(t["task"]["engine"])
+        self.assertEqual(t["task"]["title"], "llama-server")
+        self.assertIsNone(t["style"]["color"])
+        self.assertEqual(t["task"]["flags"], {})
+
+    def test_llm_entry_without_gpu_scan_keeps_own_numbers(self):
+        # A GPU-using LLM process owned by another user never appears in the
+        # GPU scan (fdinfo is owner-only), so its own fdinfo numbers stand.
+        t = build_tasks({"llama": [dict(LLAMA, gpu_pct=7.0, vram_kb=2048)]}, [])[0]
+        self.assertEqual(t["gpu"]["pct"], 7.0)
+        self.assertEqual(t["gpu"]["vram_kb"], 2048)
+
+    def test_process_group_has_full_shape(self):
+        t = build_tasks({"llama": [LLAMA]}, [])[0]
+        self.assertEqual(
+            set(t["process"]),
+            {"name", "user", "unit", "cmdline", "argv", "rss_kb", "threads", "cpu_pct"},
+        )
+        self.assertEqual(t["process"]["argv"], ["llama-server", "-m", "m.gguf"])
+
+    def test_merge_keeps_llm_threads_and_gpu_cmdline(self):
+        # The GPU-scan process group wins where it has data; `threads` exists
+        # only on LLM entries, so the merge must not clobber it with None.
+        t = build_tasks({"llama": [LLAMA]}, [GPU])[0]
+        self.assertEqual(t["process"]["threads"], 4)
+        self.assertEqual(t["process"]["cmdline"], "…")  # GPU scan's cmdline
+        self.assertEqual(t["process"]["cpu_pct"], 2.0)  # GPU scan's cpu wins
+
+    def test_lemonade_card_end_to_end(self):
+        entry = dict(
+            LLAMA,
+            engine="lemonade",
+            name="lemond",
+            argv=["/usr/bin/lemond", "--port", "13305"],
+            model=None,
+            backend="llama.cpp",
+            port="13305",
+        )
+        t = build_tasks({"lemonade": [entry]}, [])[0]
+        self.assertEqual(t["task"]["title"], "Lemonade [llama.cpp]")
+        self.assertEqual(t["task"]["backend"], "llama.cpp")
+        self.assertEqual(t["style"]["color"], "#d8e34b")
+
+
+class UnknownEngineTests(unittest.TestCase):
+    def test_unknown_engine_passthrough(self):
+        llm = {"weird": [dict(LLAMA, engine="weird", model="m")]}
+        t = build_tasks(llm, [])[0]
+        self.assertEqual(t["task"]["category"], "llm")
+        self.assertEqual(t["task"]["engine"], "weird")
+        self.assertEqual(t["style"]["color"], "#9aa0a6")
+        self.assertEqual(t["task"]["title"], "weird [m]")
+
+
+class OllamaServeTests(unittest.TestCase):
+    def test_bare_ollama_serve_is_not_a_card(self):
+        entry = dict(
+            LLAMA,
+            engine="ollama",
+            name="ollama",
+            argv=["ollama", "serve"],
+            model=None,
+            port=None,
+        )
+        self.assertEqual(build_tasks({"ollama": [entry]}, []), [])
+
+    def test_ollama_with_port_is_a_card(self):
+        entry = dict(
+            LLAMA,
+            engine="ollama",
+            name="ollama",
+            argv=["ollama", "serve"],
+            model=None,
+            port="11435",
+        )
+        tasks = build_tasks({"ollama": [entry]}, [])
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["style"]["color"], ENGINE_COLORS["ollama"])
+
+    def test_ollama_model_rider_is_a_card(self):
+        entry = dict(
+            LLAMA,
+            engine="ollama",
+            name="ollama_runner",
+            argv=["ollama runner"],
+            model="m:latest",
+        )
+        self.assertEqual(len(build_tasks({"ollama": [entry]}, [])), 1)
+
+
+class TitleTests(unittest.TestCase):
+    def test_alias_wins(self):
+        ident = {
+            "alias": "myalias",
+            "model": "m.gguf",
+            "backend": "llama.cpp",
+            "port": None,
+        }
+        self.assertEqual(resolve_title("llama", ident, "llama-server"), "myalias")
+
+    def test_llama_reads_model(self):
+        ident = {"alias": None, "model": "m.gguf", "backend": None, "port": None}
+        self.assertEqual(
+            resolve_title("llama", ident, "llama-server"), "llama.cpp [m.gguf]"
+        )
+
+    def test_lemonade_reads_backend(self):
+        ident = {"alias": None, "model": None, "backend": "lemond", "port": None}
+        self.assertEqual(
+            resolve_title("lemonade", ident, "lemond"), "Lemonade [lemond]"
+        )
+
+    def test_unknown_engine_reads_model(self):
+        ident = {"alias": None, "model": "m", "backend": None, "port": None}
+        self.assertEqual(resolve_title("weird", ident, "eng"), "weird [m]")
+
+    def test_plain_gpu_task_is_just_the_name(self):
+        self.assertEqual(resolve_title(None, {}, "comfyui"), "comfyui")
+
+    def test_known_engine_without_components_falls_to_name(self):
+        ident = {"alias": None, "model": None, "backend": None, "port": None}
+        self.assertEqual(
+            resolve_title("tgi", ident, "text-generation-launcher"),
+            "text-generation-launcher",
+        )
+
+    def test_every_engine_has_a_label_and_color(self):
+        for engine in (
+            "llama",
+            "ollama",
+            "vllm",
+            "sglang",
+            "tgi",
+            "flm",
+            "lemonade",
+            "other",
+        ):
+            self.assertIn(engine, ENGINE_LABELS)
+            self.assertTrue(ENGINE_LABELS[engine])
+            self.assertIn(engine, ENGINE_COLORS)
+
+    def test_palette_matches_the_design(self):
+        self.assertEqual(
+            ENGINE_COLORS,
+            {
+                "llama": "#4d9fff",
+                "ollama": "#e8c33a",
+                "vllm": "#b07fe8",
+                "sglang": "#3ddc84",
+                "tgi": "#ff8c42",
+                "flm": "#ec60a0",
+                "lemonade": "#d8e34b",
+                "other": "#9aa0a6",
+            },
+        )
+
+
+class FlagTests(unittest.TestCase):
+    def test_value_aliases_canonicalized(self):
+        argv = ["llama-server", "-m", "m.gguf", "-c", "8192", "-np", "2", "-ngl", "99"]
+        self.assertEqual(
+            parse_flags(argv),
+            {"ctx-size": "8192", "parallel": "2", "n-gpu-layers": "99"},
+        )
+
+    def test_identity_flags_lifted_not_duplicated(self):
+        argv = [
+            "eng",
+            "--model",
+            "m",
+            "--port",
+            "80",
+            "--alias",
+            "a",
+            "--model-id",
+            "x/y",
+        ]
+        self.assertEqual(parse_flags(argv), {})
+
+    def test_other_flags_keep_argv_spelling(self):
+        argv = [
+            "eng",
+            "--temp",
+            "0.7",
+            "--top-k",
+            "40",
+            "--flash-attn",
+            "on",
+            "--seed=42",
+        ]
+        self.assertEqual(
+            parse_flags(argv),
+            {"temp": "0.7", "top-k": "40", "flash-attn": "on", "seed": "42"},
+        )
+
+    def test_long_alias_matches_the_spelling_used(self):
+        # --n-gpu-layers is itself an alias of -ngl; either spelling lands on
+        # the same canonical key. (Identity aliases like -m canonicalize to
+        # identity keys and are lifted out by parse_flags -- covered above.)
+        argv = ["eng", "--n-gpu-layers", "5"]
+        self.assertEqual(parse_flags(argv), {"n-gpu-layers": "5"})
+        for short, long in FLAG_ALIASES.items():
+            # Skip entries where either form is an identity flag -- those are
+            # lifted to task fields, not returned in the flags dict.
+            if long in IDENTITY_FLAGS or short in IDENTITY_FLAGS:
+                continue
+            self.assertEqual(parse_flags(["x", short, "v"]), {long: "v"})
+        # Twin spellings canonicalize to the same key.
+        self.assertEqual(parse_flags(["x", "--gpu-layers", "5"]), {"n-gpu-layers": "5"})
+        self.assertEqual(parse_flags(["x", "--ctx-len", "5"]), {"ctx-size": "5"})
+
+    def test_flag_aliases_cover_the_canonical_knobs(self):
+        self.assertEqual(FLAG_ALIASES["-m"], "model")
+        self.assertEqual(FLAG_ALIASES["-c"], "ctx-size")
+        self.assertEqual(FLAG_ALIASES["-np"], "parallel")
+        self.assertEqual(FLAG_ALIASES["-ngl"], "n-gpu-layers")
+
+    def test_valueless_flags_get_null(self):
+        # A flag with no value is still shown (value null), like today's
+        # client rendering of `--flash-attn` with nothing after it.
+        self.assertEqual(parse_flags(["eng", "--check"]), {"check": None})
+
+
+class SortTests(unittest.TestCase):
+    def test_sort_llm_first_vram_desc(self):
+        a = dict(LLAMA, pid=1, vram_kb=10)
+        b = dict(LLAMA, pid=2, engine="vllm", vram_kb=99)
+        c = dict(GPU, pid=3, gpu_pct=1.0, vram_kb=500)
+        tasks = build_tasks({"llama": [a], "vllm": [b]}, [c])
+        self.assertEqual([t["pid"] for t in tasks], [2, 1, 3])
+
+    def test_null_vram_sorts_last(self):
+        a = dict(LLAMA, pid=1, vram_kb=None)
+        b = dict(LLAMA, pid=2, engine="vllm", vram_kb=5)
+        tasks = build_tasks({"llama": [a], "vllm": [b]}, [])
+        self.assertEqual([t["pid"] for t in tasks], [2, 1])
+
+    def test_equal_vram_is_stable(self):
+        a = dict(LLAMA, pid=1, vram_kb=10)
+        b = dict(LLAMA, pid=2, engine="vllm", vram_kb=10)
+        tasks = build_tasks({"llama": [a], "vllm": [b]}, [])
+        self.assertEqual([t["pid"] for t in tasks], [1, 2])
+
+
+class RedactionHookTests(unittest.TestCase):
+    def test_card_fields_are_strings_only(self):
+        # Task 3 adds redact_card here; today the contract is that no card
+        # field carries structured or non-string payload.
+        argv = ["llama-server", "-m", "m.gguf", "--port", "8080"]
+        entry = dict(LLAMA, argv=argv)
+        t = build_tasks({"llama": [entry]}, [])[0]
+        for value in t["task"]["flags"].values():
+            self.assertIsInstance(value, str)
+        self.assertIsInstance(t["process"]["cmdline"], str)
+
+
+if __name__ == "__main__":
+    unittest.main()
