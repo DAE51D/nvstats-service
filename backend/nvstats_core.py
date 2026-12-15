@@ -9,13 +9,16 @@ the sample rate drops to a trickle (NVSTATS_IDLE_SECONDS, 10 s by default) after
 a quiet period and snaps back to the normal rate on the first active sample.
 NVSTATS_IDLE_SECONDS=0 turns the whole thing off.
 
-Sample schema (version 1). Meta: schema, host, seq, ts, version, git_commit.
-Payload: gpu, sys, llm, gpu_procs (+ current_user, can_kill_all when the
-Sampler was built with detect_kill=True). Two views:
+Sample schema (version 2). Meta: schema, host, seq, ts, version, git_commit.
+Payload: gpu, npu, sys, tasks (the unified task-card array -- one card per
+process, LLM and GPU alike, see nvstats_tasks.py), ollama_models (the Ollama
+model inventory, not processes) (+ current_user, can_kill_all when the Sampler
+was built with detect_kill=True). Two views:
 
-* full    -- everything above.
-* minimal -- meta + gpu + the top few gpu_procs, trimmed to what a small
-             display needs (no argv arrays, no llm/sys).
+* full    -- everything above (cards are redacted at build time; the view's
+             redaction pass is a defensive no-op).
+* minimal -- meta + gpu/npu/sys.cpu + the top few tasks trimmed to the keys a
+             small display needs (no argv, no cmdline, no flags).
 """
 
 import logging
@@ -30,7 +33,7 @@ from nvstats_npu import NpuSampler
 from nvstats_poll import gpu_proc_sample, llm_sample, ollama_ps, sys_sample
 
 VERSION = "1.3.0"
-SCHEMA = 1
+SCHEMA = 2
 # Stamped by install.sh from `git rev-parse --short HEAD` (-dirty suffix when
 # the tree differs from HEAD), so clients can show what is actually running.
 GIT_COMMIT = "unknown"
@@ -40,8 +43,10 @@ POLL_MIN_SECONDS = 0.25
 POLL_MAX_SECONDS = 10.0
 # The heavy parts (per-process GPU scan, LLM detection, `ollama ps`) are never
 # refreshed faster than this, however short the sample interval is; between
-# refreshes a sample reuses the previous gpu_procs / llm. Only gpu and sys
-# (cheap sysfs / /proc reads) run at the full sample rate.
+# refreshes a sample reuses the previous scan pair (tasks are rebuilt from
+# the cached outputs, so the cached pair holds the raw scan results, not
+# finished cards). Only gpu and sys (cheap sysfs / /proc reads) run at the
+# full sample rate.
 SLOW_SECONDS = 1.0
 # Idle mode: trickle interval and the hysteresis band around it. At or below
 # IDLE_BELOW_PCT counts as quiet, above IDLE_ABOVE_PCT counts as working, and
@@ -53,9 +58,6 @@ IDLE_BELOW_PCT = 5.0
 IDLE_ABOVE_PCT = 15.0
 IDLE_AFTER_SECONDS = 120.0
 MINIMAL_PROCS = 5
-# Some processes (browsers, ffmpeg filter graphs) have multi-KB command lines;
-# the minimal view targets a microcontroller with little RAM.
-MINIMAL_CMDLINE_MAX = 1024
 
 log = logging.getLogger("nvstats")
 
@@ -76,42 +78,6 @@ def _can_kill_all():
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
-
-
-def _attach_gpu_to_llm(llm, procs):
-    """Give LLM cards the per-process GPU numbers from gpu_procs when their
-    own fdinfo read found none (always the case on NVIDIA)."""
-    by_pid = {p["pid"]: p for p in procs}
-    for key, entries in llm.items():
-        if key == "ollama_models":
-            continue
-        for e in entries:
-            p = by_pid.get(e.get("pid"))
-            if not p:
-                continue
-            for k in ("gpu_pct", "vram_kb"):
-                if e.get(k) is None and p.get(k) is not None:
-                    e[k] = p[k]
-            if not e.get("type"):
-                e["type"] = p.get("type", [])
-
-
-def _attach_npu_to_llm(llm, npu_procs):
-    """Fresh NPU numbers for NPU-backed LLM cards (FastFlowLM). The cached
-    `llm` is shared between samples and must not be mutated, so cards that
-    change are copied."""
-    by_pid = {p["pid"]: p for p in npu_procs}
-    out = dict(llm)
-    for key in ("flm",):
-        cards = []
-        for e in llm.get(key, []):
-            p = by_pid.get(e.get("pid"))
-            if p:
-                e = dict(e, gpu_pct=p["gpu_pct"], vram_kb=p["vram_kb"], type=["npu"])
-            cards.append(e)
-        if key in llm:
-            out[key] = cards
-    return out
 
 
 def poll_seconds_from_env(env=None):
@@ -245,36 +211,39 @@ class Sampler:
         self._stop.clear()
 
     def _sample_once(self, extra):
+        # Local import: nvstats_tasks imports the redaction helpers from this
+        # module at import time, so a top-level import here would be circular.
+        from nvstats_tasks import build_tasks
+
         now = time.monotonic()
         gpu = gpu_sample()
+        # NPU: None on hosts without one (clients then draw nothing). NPU
+        # processes join the proc list, marked type ["npu"]; build_tasks
+        # merges them with the LLM scan, so an NPU-backed LLM card (FastFlowLM)
+        # picks its numbers from there via the merge.
+        try:
+            npu, npu_procs = self._npu.sample()
+        except Exception:
+            log.exception("npu sampling failed")
+            npu, npu_procs = None, []
         # Refresh the heavy data once per SLOW_SECONDS (or every sample when
         # polling slower than that). Half a tick of slack keeps timing jitter
         # from skipping a refresh.
         interval = max(SLOW_SECONDS, self._poll)
         if self._slow is None or now - self._slow_at >= interval - self._poll / 2:
             llm = llm_sample()
-            llm["ollama_models"] = ollama_ps() or []
+            ollama_models = ollama_ps() or []
             procs = gpu_proc_sample(gpu.get("uuid"), gpu.get("backend"))
-            _attach_gpu_to_llm(llm, procs)
-            self._slow, self._slow_at = (llm, procs), now
-        llm, procs = self._slow
-        # NPU: None on hosts without one (clients then draw nothing). NPU
-        # processes join gpu_procs, marked type ["npu"], so a client lists
-        # them with the GPU ones and only shows the marker when one exists.
-        try:
-            npu, npu_procs = self._npu.sample()
-        except Exception:
-            log.exception("npu sampling failed")
-            npu, npu_procs = None, []
+            self._slow, self._slow_at = (llm, procs, ollama_models), now
+        llm, procs, ollama_models = self._slow
         if npu_procs:
             procs = list(procs) + npu_procs
-            llm = _attach_npu_to_llm(llm, npu_procs)
         return {
             "gpu": gpu,
             "npu": npu,
             "sys": sys_sample(),
-            "llm": llm,
-            "gpu_procs": procs,
+            "tasks": build_tasks(llm, procs),
+            "ollama_models": ollama_models,
             **extra,
         }
 
@@ -416,14 +385,6 @@ def redact_argv(argv):
     return out
 
 
-def _redacted(entry):
-    e = dict(entry)
-    if e.get("argv"):
-        e["argv"] = redact_argv(e["argv"])
-        e["cmdline"] = " ".join(e["argv"])
-    return e
-
-
 # --- views ------------------------------------------------------------------
 
 META_KEYS = ("schema", "host", "seq", "ts", "version", "git_commit")
@@ -432,46 +393,59 @@ META_KEYS = ("schema", "host", "seq", "ts", "version", "git_commit")
 def view_full(sample, redact=False):
     if not redact:
         return sample
+    # Local import: nvstats_tasks imports the redaction helpers from this
+    # module at import time, so a top-level import here would be circular.
+    from nvstats_tasks import redact_card
+
+    # Cards are redacted at build time (build_tasks -> redact_card), so this
+    # defensive pass is a no-op on real samples -- and on the *** mask, since
+    # redact_card is idempotent. It only matters for a card that somehow
+    # arrives unredacted.
     out = dict(sample)
-    out["gpu_procs"] = [_redacted(p) for p in sample["gpu_procs"]]
-    out["llm"] = {
-        k: (v if k == "ollama_models" else [_redacted(e) for e in v])
-        for k, v in sample["llm"].items()
-    }
+    out["tasks"] = [redact_card(c) for c in sample["tasks"]]
     return out
 
 
 def view_minimal(sample, redact=True, max_procs=MINIMAL_PROCS):
-    # NPU processes often report no memory, so rank them in their own list or
+    # The `redact` parameter is accepted for API compatibility but changes
+    # nothing: the trimmed cards carry no argv/cmdline/flags at all, so there
+    # is no secret to mask (build_tasks redacts the full cards upstream).
+    # NPU tasks often report no memory, so rank them in their own list or
     # they would never make the cut; two slots are reserved for them.
     ranked = sorted(
-        sample["gpu_procs"], key=lambda p: p.get("vram_kb") or 0, reverse=True
+        sample["tasks"], key=lambda c: c["gpu"]["vram_kb"] or 0, reverse=True
     )
-    npu_ranked = [p for p in ranked if "npu" in (p.get("type") or [])]
-    gpu_ranked = [p for p in ranked if p not in npu_ranked]
+    npu_ranked = [c for c in ranked if "npu" in c["gpu"]["types"]]
+    gpu_ranked = [c for c in ranked if c not in npu_ranked]
     keep_npu = npu_ranked[: min(2, max_procs)]
-    procs = gpu_ranked[: max_procs - len(keep_npu)] + keep_npu
+    tasks = gpu_ranked[: max_procs - len(keep_npu)] + keep_npu
     out = {k: sample[k] for k in META_KEYS}
     out["gpu"] = sample["gpu"]
     if sample.get("npu") is not None:
         out["npu"] = sample["npu"]
     out["sys"] = {"cpu": (sample.get("sys") or {}).get("cpu")}
-    out["gpu_procs"] = [_minimal_proc(p, redact) for p in procs]
+    out["tasks"] = [_minimal_task(c) for c in tasks]
     return out
 
 
-def _minimal_proc(p, redact):
-    e = {
-        "pid": p["pid"],
-        "name": p["name"],
-        "user": p["user"],
-        "vram_kb": p["vram_kb"],
-        "gpu_pct": p["gpu_pct"],
-        "cpu_pct": p["cpu_pct"],
-        "cmdline": " ".join(redact_argv(p["argv"]) if redact else p["argv"])[
-            :MINIMAL_CMDLINE_MAX
-        ],
+def _minimal_task(card):
+    """The trimmed card for the minimal view: exactly the keys a small
+    display needs, nested groups preserved."""
+    return {
+        "pid": card["pid"],
+        "process": {
+            "name": card["process"]["name"],
+            "user": card["process"]["user"],
+            "cpu_pct": card["process"]["cpu_pct"],
+        },
+        "gpu": {
+            "pct": card["gpu"]["pct"],
+            "vram_kb": card["gpu"]["vram_kb"],
+            "types": card["gpu"]["types"],
+        },
+        "task": {
+            "category": card["task"]["category"],
+            "title": card["task"]["title"],
+        },
+        "style": {"color": card["style"]["color"]},
     }
-    if "npu" in (p.get("type") or []):
-        e["type"] = ["npu"]  # only hosts with an NPU ever carry this key
-    return e

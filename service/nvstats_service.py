@@ -8,7 +8,7 @@ NVSTATS_HTTP=1 it also serves the read-only HTTP API from the same sampler
 
 Interfaces:
   com.daevid.nvstats.Sample
-    Get() -> s  # JSON: {gpu, sys, llm, gpu_procs, current_user, can_kill_all, + meta}
+    Get() -> s  # JSON: {gpu, npu, sys, tasks, ollama_models, current_user, can_kill_all, + meta}
   com.daevid.nvstats.Status
     IsAlive() -> (b)
     Restart() -> (b)

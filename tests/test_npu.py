@@ -149,23 +149,20 @@ class LlmAndViewTests(unittest.TestCase):
 
     def test_minimal_view_omits_npu_without_one(self):
         sample = {k: 0 for k in core.META_KEYS}
-        sample.update(gpu={}, sys={}, gpu_procs=[], npu=None)
+        sample.update(gpu={}, sys={}, tasks=[], npu=None)
         self.assertNotIn("npu", core.view_minimal(sample))
 
-    def test_minimal_view_keeps_npu_and_reserves_slots_for_its_processes(self):
-        def p(pid, vram, types):
+    def test_minimal_view_keeps_npu_and_reserves_slots_for_its_tasks(self):
+        def card(pid, vram, types):
             return {
                 "pid": pid,
-                "name": "n",
-                "user": "u",
-                "unit": None,
-                "argv": ["n"],
-                "cmdline": "n",
-                "type": types,
-                "gpu_pct": 1.0,
-                "vram_kb": vram,
-                "cpu_pct": 1.0,
-                "rss_kb": 1,
+                "process": {"name": "n", "user": "u", "cpu_pct": 1.0},
+                "gpu": {"pct": 1.0, "vram_kb": vram, "types": types},
+                "task": {
+                    "category": "gpu" if types != ["npu"] else "llm",
+                    "title": "n",
+                },
+                "style": {"color": None},
             }
 
         sample = {k: 0 for k in core.META_KEYS}
@@ -173,15 +170,15 @@ class LlmAndViewTests(unittest.TestCase):
             gpu={},
             sys={},
             npu={"present": True, "readable": False, "reason": "permission"},
-            gpu_procs=[p(i, 1000 - i, ["compute"]) for i in range(9)]
-            + [p(99, None, ["npu"])],
+            tasks=[card(i, 1000 - i, ["compute"]) for i in range(9)]
+            + [card(99, None, ["npu"])],
         )
         out = core.view_minimal(sample)
         self.assertEqual(out["npu"]["reason"], "permission")
-        self.assertEqual(len(out["gpu_procs"]), core.MINIMAL_PROCS)
-        npu_rows = [r for r in out["gpu_procs"] if r.get("type") == ["npu"]]
+        self.assertEqual(len(out["tasks"]), core.MINIMAL_PROCS)
+        npu_rows = [r for r in out["tasks"] if r["gpu"]["types"] == ["npu"]]
         self.assertEqual([r["pid"] for r in npu_rows], [99])
-        gpu_rows = [r for r in out["gpu_procs"] if "type" not in r]
+        gpu_rows = [r for r in out["tasks"] if r["gpu"]["types"] != ["npu"]]
         self.assertTrue(gpu_rows)  # GPU rows stay unmarked
 
 

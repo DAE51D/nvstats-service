@@ -52,9 +52,21 @@ class HttpTests(unittest.TestCase):
         base = self.start()
         mini = json.load(self.get(base + "/api/v1/sample"))
         full = json.load(self.get(base + "/api/v1/sample?full=1"))
+        # Schema 2: minimal is meta + gpu/sys (+ npu when present) + trimmed
+        # task cards; full carries the whole sample incl. the inventory.
         self.assertNotIn("llm", mini)
-        self.assertIn("llm", full)
+        self.assertNotIn("gpu_procs", full)
+        self.assertIn("tasks", mini)
+        self.assertNotIn("ollama_models", mini)
+        self.assertIn("ollama_models", full)
         self.assertNotIn("s3cret", json.dumps(full))
+
+    def test_minimal_cards_carry_no_secrets(self):
+        # Cards are redacted at build time, so the secret never reaches any
+        # view -- including the minimal one.
+        base = self.start()
+        mini = json.load(self.get(base + "/api/v1/sample"))
+        self.assertNotIn("s3cret", json.dumps(mini))
 
     def test_stream_first_event(self):
         base = self.start()
@@ -63,7 +75,7 @@ class HttpTests(unittest.TestCase):
         resp.close()
         self.assertEqual(lines[0], "id: 7")
         self.assertEqual(lines[1], "event: sample")
-        self.assertEqual(json.loads(lines[2][len("data: "):])["seq"], 7)
+        self.assertEqual(json.loads(lines[2][len("data: ") :])["seq"], 7)
 
     def test_unknown_path(self):
         base = self.start()
