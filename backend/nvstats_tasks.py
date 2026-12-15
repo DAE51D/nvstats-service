@@ -27,6 +27,20 @@ through ``redact_card``, so no consumer ever sees a cleartext secret.
 
 from nvstats_core import MASK, is_secret, redact_argv, redact_value
 
+
+def _is_negative_number(s):
+    """True for a leading-dash token that is actually a negative number
+    (``-1``, ``-0.5``), not the next option. Used by parse_flags so
+    ``-ngl -1`` keeps its value instead of treating ``-1`` as a flag."""
+    if not s.startswith("-") or len(s) < 2:
+        return False
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
 # Per-engine pinned colors and human labels. Unknown engine keys fall back to
 # "other" (gray + "Other AI"); a plain GPU task (no engine) gets color None so
 # each client uses its own theme default.
@@ -110,7 +124,12 @@ def parse_flags(argv):
         key = FLAG_ALIASES.get(name, name.lstrip("-"))
         if eq:
             value = inline
-        elif i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+        elif i + 1 < len(argv) and (
+            not argv[i + 1].startswith("-")
+            # A leading "-" that is part of a negative number (-ngl -1) is a
+            # value, not the next option.
+            or _is_negative_number(argv[i + 1])
+        ):
             value = argv[i + 1]
             i += 1
         else:
@@ -242,11 +261,13 @@ def build_tasks(llm, procs):
     llm category first, gpu category second, each vram desc (null last),
     stable -- clients never re-sort."""
     cards = {}  # pid -> card, llm first so the merge keeps LLM task fields
+    excluded_pids = set()  # bare ollama serve pids: never become cards
     for engine, entries in (llm or {}).items():
         for entry in entries:
             if entry.get("engine") is None:
                 entry = dict(entry, engine=engine)
             if _is_bare_ollama(entry):
+                excluded_pids.add(entry["pid"])
                 continue
             pid = entry["pid"]
             if pid in cards:
@@ -254,7 +275,30 @@ def build_tasks(llm, procs):
                 # (dict iteration order), matching single-scan reality.
                 continue
             cards[pid] = _from_llm_entry(entry)
-    by_pid = {p["pid"]: p for p in procs or []}
+    # Coalesce duplicate GPU-scan rows for the same pid BEFORE the merge: the
+    # sampler appends NPU rows after GPU rows, so a pid using both devices can
+    # appear twice in `procs`. Merge device types and keep the higher vram so
+    # no device marker or measurement is lost.
+    gpu_by_pid = {}
+    for proc in procs or []:
+        pid = proc["pid"]
+        if pid in excluded_pids:
+            continue
+        existing = gpu_by_pid.get(pid)
+        if existing is None:
+            gpu_by_pid[pid] = proc
+        else:
+            # Union the device types; keep the higher vram.
+            types = list(existing.get("type") or [])
+            types += [t for t in (proc.get("type") or []) if t not in types]
+            merged = dict(existing)
+            merged["type"] = types
+            if (proc.get("vram_kb") or 0) > (existing.get("vram_kb") or 0):
+                merged["vram_kb"] = proc["vram_kb"]
+                merged["gpu_pct"] = proc.get("gpu_pct", existing.get("gpu_pct"))
+            gpu_by_pid[pid] = merged
+    procs = list(gpu_by_pid.values())
+    by_pid = {p["pid"]: p for p in procs}
     for pid, card in cards.items():
         proc = by_pid.get(pid)
         if proc is None:
@@ -270,7 +314,7 @@ def build_tasks(llm, procs):
         merged_types = list(gpu_card["gpu"]["types"])
         merged_types += [t for t in card["gpu"]["types"] if t not in merged_types]
         card["gpu"] = dict(gpu_card["gpu"], types=merged_types)
-    for proc in procs or []:
+    for proc in procs:
         if proc["pid"] not in cards:
             cards[proc["pid"]] = _from_gpu_entry(proc)
 

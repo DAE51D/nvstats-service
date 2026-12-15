@@ -155,6 +155,21 @@ class OllamaServeTests(unittest.TestCase):
         )
         self.assertEqual(len(build_tasks({"ollama": [entry]}, [])), 1)
 
+    def test_bare_ollama_serve_excluded_from_gpu_scan_too(self):
+        # Copilot review fix: a bare `ollama serve` pid that ALSO appears in
+        # the GPU scan must not be re-added as a gpu-category card. The LLM
+        # pass records the pid as excluded; the GPU pass honours it.
+        entry = dict(
+            LLAMA,
+            engine="ollama",
+            name="ollama",
+            argv=["ollama", "serve"],
+            model=None,
+            port=None,
+        )
+        gpu = dict(GPU, pid=entry["pid"], name="ollama", argv=["ollama", "serve"])
+        self.assertEqual(build_tasks({"ollama": [entry]}, [gpu]), [])
+
 
 class TitleTests(unittest.TestCase):
     def test_alias_wins(self):
@@ -296,6 +311,19 @@ class FlagTests(unittest.TestCase):
         # client rendering of `--flash-attn` with nothing after it.
         self.assertEqual(parse_flags(["eng", "--check"]), {"check": None})
 
+    def test_negative_numeric_value_preserved(self):
+        # A leading-dash token that is a negative number (-ngl -1) is the
+        # flag's value, not the next option. Copilot review fix.
+        self.assertEqual(parse_flags(["eng", "-ngl", "-1"]), {"n-gpu-layers": "-1"})
+        self.assertEqual(
+            parse_flags(["eng", "--n-gpu-layers", "-1"]), {"n-gpu-layers": "-1"}
+        )
+        # A real option after a negative number still starts a new flag.
+        self.assertEqual(
+            parse_flags(["eng", "-ngl", "-1", "--temp", "0.7"]),
+            {"n-gpu-layers": "-1", "temp": "0.7"},
+        )
+
 
 class SortTests(unittest.TestCase):
     def test_sort_llm_first_vram_desc(self):
@@ -410,6 +438,27 @@ class RedactCardTests(unittest.TestCase):
         once = redact_card(c)
         self.assertEqual(redact_card(once), once)
 
+    def test_masks_inline_value_carrying_secret_keyword(self):
+        # Copilot review fix: an option whose VALUE carries a secret keyword
+        # (--alias auth-token=abc) is masked even though the option name is
+        # clean, and a bare positional value carrying a keyword is masked too.
+        c = self.card(
+            argv=["llama-server", "--alias", "auth-token=abc", "/models/key-file.gguf"]
+        )
+        c["process"]["argv"] = [
+            "llama-server",
+            "--alias",
+            "auth-token=abc",
+            "/models/key-file.gguf",
+        ]
+        c["process"]["cmdline"] = " ".join(c["process"]["argv"])
+        r = redact_card(c)
+        argv = r["process"]["argv"]
+        self.assertNotIn("auth-token=abc", " ".join(argv))
+        self.assertNotIn("key-file", " ".join(argv))
+        self.assertIn("--alias", argv)
+        self.assertIn("***", argv)
+
 
 class RedactionHookTests(unittest.TestCase):
     def test_build_tasks_output_is_redacted_end_to_end(self):
@@ -474,6 +523,33 @@ class TitleRedactionAndNpuMerge(unittest.TestCase):
         card = build_tasks({"flm": [e]}, [proc])[0]
         self.assertIn("npu", card["gpu"]["types"])
         self.assertIn("compute", card["gpu"]["types"])
+
+    def test_duplicate_gpu_rows_coalesced(self):
+        # Copilot review fix: the sampler appends NPU rows after GPU rows, so
+        # a pid using both devices can appear twice in `procs`. build_tasks
+        # coalesces them: union the device types, keep the higher vram.
+        gpu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["compute"],
+            "vram_kb": 100,
+            "gpu_pct": 5.0,
+        }
+        npu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["npu"],
+            "vram_kb": 50,
+            "gpu_pct": 1.0,
+        }
+        tasks = build_tasks({}, [gpu_row, npu_row])
+        self.assertEqual(len(tasks), 1)
+        t = tasks[0]
+        self.assertIn("compute", t["gpu"]["types"])
+        self.assertIn("npu", t["gpu"]["types"])
+        self.assertEqual(t["gpu"]["vram_kb"], 100)  # higher vram kept
 
 
 if __name__ == "__main__":
