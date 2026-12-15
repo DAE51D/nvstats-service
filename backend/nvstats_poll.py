@@ -375,7 +375,14 @@ def llm_sample():
             entry["port"] = _find("--port", argv)
             lemonade.append(entry)
         elif engine == "other":
-            entry["model"] = _model_signal(argv) or _find("--model", argv)
+            # Any standard model flag's value counts as the model, not just
+            # --model: the Basalt wrapper matches on --engine-bin, whose value
+            # is a binary path rather than a .basalt file. Without this the
+            # desktop clients (which require a model to render an other/unknown
+            # card) would drop it while the LCD shows it.
+            entry["model"] = _model_signal(argv) or next(
+                (v for flag in MODEL_FLAGS if (v := _find(flag, argv))), None
+            )
             entry["port"] = _find("--port", argv)
             other.append(entry)
     return {

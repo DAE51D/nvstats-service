@@ -1,9 +1,11 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
+import nvstats_poll as poll
 from nvstats_poll import _classify_llm, _lemonade_backend, _llm_model
 
 
@@ -122,6 +124,52 @@ class LlmDetectionTests(unittest.TestCase):
             "other",
         )
         self.assertIsNone(_classify_llm(["code", "--extension", "vllm-helper"]))
+
+
+class OtherEntryModelTests(unittest.TestCase):
+    """The 'other' card's model field decides whether the desktop clients
+    render it: onvtop drops other/unknown entries without a model and knvtop
+    filters them out. The Basalt wrapper (python -m serve.server
+    --engine-bin /opt/basalt/bin/basalt) matches via a model FLAG whose value
+    is not a model file, so the flag's value must become the model — the
+    Review Focus expects this wrapper visible in every client."""
+
+    def test_flag_only_match_still_gets_a_model(self):
+        argv = [
+            "python",
+            "-m",
+            "serve.server",
+            "--engine-bin",
+            "/opt/basalt/bin/basalt",
+        ]
+        status = {"Name": "python", "VmRSS": "1024 kB", "Threads": "2"}
+        with (
+            mock.patch.object(poll.os, "listdir", return_value=["42"]),
+            mock.patch.object(poll, "_proc_cmdline", return_value=argv),
+            mock.patch.object(poll, "_proc_status", return_value=status),
+            mock.patch.object(poll, "_proc_cpu_pct", return_value=0.0),
+            mock.patch.object(poll, "_fdinfo_gpu_stats", return_value=None),
+            mock.patch.object(poll, "_username", return_value="u"),
+            mock.patch.object(poll, "owning_unit", return_value=None),
+        ):
+            sample = poll.llm_sample()
+        self.assertEqual(len(sample["other"]), 1)
+        self.assertEqual(sample["other"][0]["model"], "/opt/basalt/bin/basalt")
+
+    def test_model_file_signal_still_wins(self):
+        argv = ["dynalm", "run", "./my-model.gguf", "--model", "ignored"]
+        status = {"Name": "dynalm", "VmRSS": "1024 kB", "Threads": "1"}
+        with (
+            mock.patch.object(poll.os, "listdir", return_value=["43"]),
+            mock.patch.object(poll, "_proc_cmdline", return_value=argv),
+            mock.patch.object(poll, "_proc_status", return_value=status),
+            mock.patch.object(poll, "_proc_cpu_pct", return_value=0.0),
+            mock.patch.object(poll, "_fdinfo_gpu_stats", return_value=None),
+            mock.patch.object(poll, "_username", return_value="u"),
+            mock.patch.object(poll, "owning_unit", return_value=None),
+        ):
+            sample = poll.llm_sample()
+        self.assertEqual(sample["other"][0]["model"], "./my-model.gguf")
 
 
 if __name__ == "__main__":
