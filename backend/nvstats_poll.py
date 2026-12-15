@@ -156,11 +156,27 @@ def _lemonade_backend(path):
     naming any of them.
     """
     parts = path.split("/")
-    for i, part in enumerate(parts[:-2]):
+    # The backend must be a directory, so it can't be the last component
+    # (a binary sitting directly in lemonade/bin/ is not a backend).
+    for i, part in enumerate(parts[:-3]):
         if part == "lemonade" and parts[i + 1] == "bin":
             backend = parts[i + 2]
             return backend if backend and not backend.startswith(".") else None
     return None
+
+
+def _model_flag_value(argv):
+    """Value of the first standard model flag present (`--flag v` or `--flag=v`)."""
+    for flag in MODEL_FLAGS:
+        value = _find(flag, argv)
+        if value:
+            return value
+    return None
+
+
+def _has_model_flag(argv):
+    """True if any standard model flag appears, in either `--flag` or `--flag=v` form."""
+    return any(a in MODEL_FLAGS or a.partition("=")[0] in MODEL_FLAGS for a in argv)
 
 
 def _model_signal(argv):
@@ -244,7 +260,7 @@ def _classify_llm(argv):
     # raw argv attached, so an unnamed engine is visible instead of missing.
     if _model_signal(argv) is not None:
         return "other"
-    if any(flag in argv for flag in MODEL_FLAGS):
+    if _has_model_flag(argv):
         return "other"
     if module and os.path.basename(module).endswith(MODEL_EXTENSIONS):
         return "other"
@@ -281,7 +297,7 @@ def _llm_model(engine, argv):
     if engine == "tgi":
         return _find("--model-id", argv) or _find("--model", argv)
     if engine == "lemonade":
-        return _find("--model", argv) or _find("-m", argv)
+        return _model_flag_value(argv) or _find("-m", argv)
     return None
 
 
@@ -380,8 +396,11 @@ def llm_sample():
             # is a binary path rather than a .basalt file. Without this the
             # desktop clients (which require a model to render an other/unknown
             # card) would drop it while the LCD shows it.
-            entry["model"] = _model_signal(argv) or next(
-                (v for flag in MODEL_FLAGS if (v := _find(flag, argv))), None
+            # A flag with no value (`--model` as the last arg) falls back to
+            # the process name so desktop clients, which drop model-less
+            # other cards, still show it.
+            entry["model"] = (
+                _model_signal(argv) or _model_flag_value(argv) or entry["name"]
             )
             entry["port"] = _find("--port", argv)
             other.append(entry)

@@ -126,6 +126,67 @@ class LlmDetectionTests(unittest.TestCase):
         self.assertIsNone(_classify_llm(["code", "--extension", "vllm-helper"]))
 
 
+class SignalEdgeCaseTests(unittest.TestCase):
+    def test_flag_equals_form_is_detected(self):
+        self.assertEqual(_classify_llm(["eng", "--model=foo/bar"]), "other")
+        self.assertEqual(_classify_llm(["eng", "--model-path=/m/x"]), "other")
+        self.assertEqual(_classify_llm(["eng", "--model="]), "other")
+
+    def test_excluded_extensions_are_not_signals(self):
+        for name in ("a.pkl", "a.sft", "a.h5", "a.tflite", "a.mlmodel"):
+            self.assertIsNone(_classify_llm(["viewer", name]), name)
+
+    def test_lemonade_backend_must_be_a_directory(self):
+        self.assertIsNone(_lemonade_backend("/x/lemonade/bin/lemonade-cli"))
+        self.assertEqual(_lemonade_backend("/x/lemonade/bin/loom/loom"), "loom")
+
+    def test_lemonade_model_reads_any_model_flag(self):
+        argv = ["/v/lemonade/bin/loom/rocm/loom-server", "--model-path", "/m/x"]
+        self.assertEqual(_llm_model("lemonade", argv), "/m/x")
+        self.assertEqual(
+            _llm_model("lemonade", ["/v/lemonade/bin/loom/x/s", "--model=/m/y"]),
+            "/m/y",
+        )
+
+
+class OtherEntryFallbackTests(unittest.TestCase):
+    def _sample(self, pid, argv, name="eng"):
+        status = {"Name": name, "VmRSS": "1024 kB", "Threads": "1"}
+        with (
+            mock.patch.object(poll.os, "listdir", return_value=[pid]),
+            mock.patch.object(poll, "_proc_cmdline", return_value=argv),
+            mock.patch.object(poll, "_proc_status", return_value=status),
+            mock.patch.object(poll, "_proc_cpu_pct", return_value=0.0),
+            mock.patch.object(poll, "_fdinfo_gpu_stats", return_value=None),
+            mock.patch.object(poll, "_username", return_value="u"),
+            mock.patch.object(poll, "owning_unit", return_value=None),
+        ):
+            return poll.llm_sample()
+
+    def test_valueless_flag_falls_back_to_process_name(self):
+        sample = self._sample("44", ["eng", "--serve", "--model"])
+        self.assertEqual(sample["other"][0]["model"], "eng")
+
+    def test_lemonade_entry_carries_backend(self):
+        argv = ["/v/lemonade/bin/loom/rocm/loom-server", "--port", "8080"]
+        sample = self._sample("45", argv, name="loom-server")
+        self.assertEqual(sample["lemonade"][0]["backend"], "loom")
+
+    def test_basalt_wrapper_and_engine_both_render(self):
+        wrapper = [
+            "python",
+            "-m",
+            "serve.server",
+            "--engine-bin",
+            "/opt/basalt/bin/basalt",
+        ]
+        engine = ["/opt/basalt/bin/basalt", "--serve", "--model", "/m/Q4.basalt"]
+        models = []
+        for pid, argv in (("46", wrapper), ("47", engine)):
+            models.append(self._sample(pid, argv)["other"][0]["model"])
+        self.assertEqual(models, ["/opt/basalt/bin/basalt", "/m/Q4.basalt"])
+
+
 class OtherEntryModelTests(unittest.TestCase):
     """The 'other' card's model field decides whether the desktop clients
     render it: onvtop drops other/unknown entries without a model and knvtop

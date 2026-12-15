@@ -30,7 +30,7 @@ from nvstats_gpu import gpu_sample
 from nvstats_npu import NpuSampler
 from nvstats_poll import gpu_proc_sample, llm_sample, ollama_ps, sys_sample
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 SCHEMA = 1
 # Stamped by install.sh from `git rev-parse --short HEAD` (-dirty suffix when
 # the tree differs from HEAD), so clients can show what is actually running.
