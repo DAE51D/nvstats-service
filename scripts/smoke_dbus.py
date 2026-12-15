@@ -36,12 +36,23 @@ def main():
                         sample.get("sys"), dict
                     ):
                         raise RuntimeError("D-Bus returned an invalid sample shape")
-                    llm = sample.get("llm", {})
-                    if not all(
-                        isinstance(llm.get(engine), list)
-                        for engine in ("llama", "ollama", "vllm", "sglang", "tgi")
+                    if sample.get("schema") != 2:
+                        raise RuntimeError("D-Bus returned schema != 2")
+                    tasks = sample.get("tasks")
+                    if not isinstance(tasks, list) or not all(
+                        isinstance(card, dict)
+                        and isinstance(card.get("pid"), int)
+                        and all(
+                            isinstance(card.get(group), dict)
+                            for group in ("process", "gpu", "task", "style")
+                        )
+                        for card in tasks
                     ):
-                        raise RuntimeError("D-Bus returned an invalid LLM sample shape")
+                        raise RuntimeError("D-Bus returned an invalid tasks shape")
+                    if not isinstance(sample.get("ollama_models"), list):
+                        raise RuntimeError(
+                            "D-Bus returned an invalid ollama_models shape"
+                        )
                     if not sample["sys"].get("ram_total"):
                         last_error = "waiting for the first telemetry poll"
                         time.sleep(0.25)

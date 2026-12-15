@@ -8,7 +8,7 @@ NVSTATS_HTTP=1 it also serves the read-only HTTP API from the same sampler
 
 Interfaces:
   com.daevid.nvstats.Sample
-    Get() -> s  # JSON: {gpu, sys, llm, gpu_procs, current_user, can_kill_all, + meta}
+    Get() -> s  # JSON: {gpu, npu, sys, tasks, ollama_models, current_user, can_kill_all, + meta}
   com.daevid.nvstats.Status
     IsAlive() -> (b)
     Restart() -> (b)
@@ -45,18 +45,21 @@ RESTART_PATH_PREFIX = "/com/daevid/nvstats/restart"
 
 sampler = core.Sampler(detect_kill=True)
 
+# Placeholder served before the first real sample lands (the sampler's first
+# tick includes the slow scan and can take seconds). Must match the schema
+# Sampler publishes in nvstats_core._poll_loop, so schema-gated clients don't
+# flash an "upgrade needed" banner: same top-level keys, empty/neutral values.
+# current_user/can_kill_all come from the Sampler's detect_kill extras; the
+# safe defaults here mean "assume kill is restricted" until the first sample.
 EMPTY_SAMPLE = {
     "gpu": {},
+    "npu": {},
     "sys": {},
-    "llm": {
-        "llama": [],
-        "ollama": [],
-        "vllm": [],
-        "sglang": [],
-        "tgi": [],
-        "ollama_models": [],
-    },
-    "gpu_procs": [],
+    "tasks": [],
+    "ollama_models": [],
+    "current_user": "",
+    "can_kill_all": False,
+    "schema": core.SCHEMA,
 }
 
 

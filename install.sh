@@ -90,7 +90,7 @@ stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/service" "$stage/backend"
 cp "$repo_dir"/service/nvstats_service.py "$repo_dir"/service/nvstats_httpd.py "$stage/service/"
-cp "$repo_dir"/backend/nvstats_core.py "$repo_dir"/backend/nvstats_gpu.py "$repo_dir"/backend/nvstats_npu.py "$repo_dir"/backend/nvstats_poll.py "$stage/backend/"
+cp "$repo_dir"/backend/nvstats_core.py "$repo_dir"/backend/nvstats_gpu.py "$repo_dir"/backend/nvstats_npu.py "$repo_dir"/backend/nvstats_poll.py "$repo_dir"/backend/nvstats_tasks.py "$stage/backend/"
 sed -i "s/^GIT_COMMIT = .*/GIT_COMMIT = \"$commit\"/" "$stage/backend/nvstats_core.py"
 
 if [[ "$mode" == system ]]; then
