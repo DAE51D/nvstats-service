@@ -257,21 +257,29 @@ class FlagTests(unittest.TestCase):
             {"temp": "0.7", "top-k": "40", "flash-attn": "on", "seed": "42"},
         )
 
-    def test_long_alias_matches_the_spelling_used(self):
-        # --n-gpu-layers is itself an alias of -ngl; either spelling lands on
-        # the same canonical key. (Identity aliases like -m canonicalize to
-        # identity keys and are lifted out by parse_flags -- covered above.)
-        argv = ["eng", "--n-gpu-layers", "5"]
-        self.assertEqual(parse_flags(argv), {"n-gpu-layers": "5"})
-        for short, long in FLAG_ALIASES.items():
-            # Skip entries where either form is an identity flag -- those are
-            # lifted to task fields, not returned in the flags dict.
-            if long in IDENTITY_FLAGS or short in IDENTITY_FLAGS:
-                continue
-            self.assertEqual(parse_flags(["x", short, "v"]), {long: "v"})
-        # Twin spellings canonicalize to the same key.
-        self.assertEqual(parse_flags(["x", "--gpu-layers", "5"]), {"n-gpu-layers": "5"})
-        self.assertEqual(parse_flags(["x", "--ctx-len", "5"]), {"ctx-size": "5"})
+    def test_every_alias_pair_canonicalizes(self):
+        # Every entry of the alias table is exercised explicitly: both the
+        # short and the long spelling of each pair must land on the canonical
+        # key. Identity aliases (-m/--model) canonicalize to identity keys,
+        # which parse_flags lifts out of the dict -- for those, assert the
+        # canonical key the alias maps to and that the flag is dropped.
+        for spelling, canonical in FLAG_ALIASES.items():
+            with self.subTest(spelling=spelling):
+                if canonical in IDENTITY_FLAGS:
+                    self.assertEqual(parse_flags(["x", spelling, "v"]), {})
+                else:
+                    self.assertEqual(
+                        parse_flags(["x", spelling, "v"]), {canonical: "v"}
+                    )
+        # Twin spellings of the same knob (e.g. -ngl and --gpu-layers)
+        # canonicalize to the same key.
+        self.assertEqual(
+            parse_flags(["x", "-ngl", "5", "--gpu-layers", "6"]),
+            {"n-gpu-layers": "6"},
+        )
+        self.assertEqual(
+            parse_flags(["x", "-c", "5", "--ctx-len", "6"]), {"ctx-size": "6"}
+        )
 
     def test_flag_aliases_cover_the_canonical_knobs(self):
         self.assertEqual(FLAG_ALIASES["-m"], "model")
