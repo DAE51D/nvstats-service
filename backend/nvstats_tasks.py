@@ -265,7 +265,11 @@ def build_tasks(llm, procs):
         card["process"].update(
             {k: v for k, v in gpu_card["process"].items() if v is not None}
         )
-        card["gpu"] = gpu_card["gpu"]
+        # Keep a device type the LLM scan asserted (flm -> "npu") even if the
+        # GPU scan reports the pid under a different type.
+        merged_types = list(gpu_card["gpu"]["types"])
+        merged_types += [t for t in card["gpu"]["types"] if t not in merged_types]
+        card["gpu"] = dict(gpu_card["gpu"], types=merged_types)
     for proc in procs or []:
         if proc["pid"] not in cards:
             cards[proc["pid"]] = _from_gpu_entry(proc)
@@ -310,6 +314,10 @@ def redact_card(card):
     # path carrying `key` is masked, an ordinary path is not.
     for field in ("model", "backend", "port", "alias"):
         task[field] = redact_value(task.get(field))
+    # The title was resolved from the raw identity fields at build time, so a
+    # keyword-bearing model/alias would still show through it. Re-resolve from
+    # the masked fields (idempotent; a plain GPU task resolves to its name).
+    task["title"] = resolve_title(task.get("engine"), task, card["process"].get("name"))
     out["task"] = task
     process = dict(card["process"])
     # Rebuilt from the redacted argv so the two can never disagree and no

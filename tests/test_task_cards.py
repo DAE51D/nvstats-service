@@ -401,15 +401,15 @@ class RedactCardTests(unittest.TestCase):
         self.assertEqual(c["task"]["flags"]["api-key"], "abc123")
         self.assertEqual(c["process"]["argv"][2], "abc123")
 
-
-
     def test_redaction_is_idempotent(self):
         # Task 4 runs a defensive second pass over already-redacted cards; it
         # must be a no-op on the mask rather than corrupting it.
-        c = self.card(flags={"api-key": "abc123", "temp": "0.7"},
-                      model="/models/key-8b.gguf")
+        c = self.card(
+            flags={"api-key": "abc123", "temp": "0.7"}, model="/models/key-8b.gguf"
+        )
         once = redact_card(c)
         self.assertEqual(redact_card(once), once)
+
 
 class RedactionHookTests(unittest.TestCase):
     def test_build_tasks_output_is_redacted_end_to_end(self):
@@ -443,6 +443,37 @@ class RedactionHookTests(unittest.TestCase):
         for value in t["task"]["flags"].values():
             self.assertIsInstance(value, (str, type(None)))
         self.assertIsInstance(t["process"]["cmdline"], str)
+
+
+class TitleRedactionAndNpuMerge(unittest.TestCase):
+    def test_title_does_not_leak_masked_model(self):
+        e = dict(
+            LLAMA,
+            model="my-api-key-model.gguf",
+            argv=["llama-server", "-m", "my-api-key-model.gguf"],
+        )
+        card = build_tasks({"llama": [e]}, [])[0]
+        self.assertEqual(card["task"]["model"], "***")
+        self.assertNotIn("api-key", card["task"]["title"])
+        # idempotent
+        self.assertEqual(redact_card(card)["task"]["title"], card["task"]["title"])
+
+    def test_plain_gpu_title_is_name(self):
+        proc = {"pid": 5, "name": "comfyui", "argv": ["comfyui"], "vram_kb": 1}
+        self.assertEqual(build_tasks({}, [proc])[0]["task"]["title"], "comfyui")
+
+    def test_merge_keeps_llm_npu_type(self):
+        e = dict(LLAMA, engine="flm", type=["npu"])
+        proc = {
+            "pid": e["pid"],
+            "name": "flm",
+            "argv": ["flm"],
+            "type": ["compute"],
+            "vram_kb": 1,
+        }
+        card = build_tasks({"flm": [e]}, [proc])[0]
+        self.assertIn("npu", card["gpu"]["types"])
+        self.assertIn("compute", card["gpu"]["types"])
 
 
 if __name__ == "__main__":
