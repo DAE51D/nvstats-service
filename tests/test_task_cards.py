@@ -10,6 +10,7 @@ from nvstats_tasks import (
     FLAG_ALIASES,
     IDENTITY_FLAGS,
     build_tasks,
+    cmdline_summary,
     parse_flags,
     redact_card,
     resolve_title,
@@ -79,7 +80,17 @@ class MergeTests(unittest.TestCase):
         t = build_tasks({"llama": [LLAMA]}, [])[0]
         self.assertEqual(
             set(t["process"]),
-            {"name", "user", "unit", "cmdline", "argv", "rss_kb", "threads", "cpu_pct"},
+            {
+                "name",
+                "user",
+                "unit",
+                "cmdline",
+                "cmdline_summary",
+                "argv",
+                "rss_kb",
+                "threads",
+                "cpu_pct",
+            },
         )
         self.assertEqual(t["process"]["argv"], ["llama-server", "-m", "m.gguf"])
 
@@ -597,6 +608,70 @@ class TitleRedactionAndNpuMerge(unittest.TestCase):
         t = build_tasks({}, [gpu_row, npu_row])[0]
         self.assertEqual(t["gpu"]["vram_kb"], 99)  # higher vram wins
         self.assertEqual(t["gpu"]["pct"], 80.0)  # active reading preserved
+
+
+class CmdlineSummary(unittest.TestCase):
+    def test_exe_plus_first_real_arg(self):
+        argv = ["/usr/bin/llama-server", "-m", "/models/qwen.gguf", "--port", "8080"]
+        self.assertEqual(cmdline_summary(argv), "llama-server /models/qwen.gguf")
+
+    def test_first_non_flag_token_is_the_argument(self):
+        # Best-effort: the first token not starting with "-" is taken as the
+        # argument. A flag's value (0.0.0.0) is indistinguishable from a real
+        # arg without full flag parsing, so it can be picked -- that is an
+        # acceptable trade for a one-line summary.
+        argv = ["llama-server", "--host", "0.0.0.0", "-c", "4096", "model.gguf"]
+        self.assertEqual(cmdline_summary(argv), "llama-server 0.0.0.0")
+
+    def test_leading_flags_before_the_real_arg(self):
+        # When the argv starts with bare flags (no values), the first real
+        # argument after them is picked.
+        argv = ["llama-server", "--flash-attn", "--no-mmap", "model.gguf"]
+        self.assertEqual(cmdline_summary(argv), "llama-server model.gguf")
+
+    def test_exe_only_when_no_argument(self):
+        self.assertEqual(
+            cmdline_summary(["llama-server", "--flash-attn"]), "llama-server"
+        )
+
+    def test_empty_argv_is_empty_string(self):
+        self.assertEqual(cmdline_summary([]), "")
+        self.assertEqual(cmdline_summary(None), "")
+
+    def test_negative_number_is_not_the_argument(self):
+        # -1 is a flag value, not a real argument; skip it.
+        argv = ["llama-server", "-ngl", "-1", "model.gguf"]
+        self.assertEqual(cmdline_summary(argv), "llama-server model.gguf")
+
+    def test_long_summary_is_capped_with_ellipsis(self):
+        long_arg = "/a/" + "b" * 100
+        s = cmdline_summary(["exe", long_arg])
+        self.assertLessEqual(len(s), 60)
+        self.assertTrue(s.endswith("…"))
+
+    def test_agent_harness_argv_does_not_flood(self):
+        # The real case that prompted this: an agent harness whose argv is a
+        # wall of MCP tool names. The summary stays short.
+        argv = [
+            "/home/dae51d/.claude/local/node_modules/.bin/claude",
+            "--model",
+            "claude-sonnet-5-5",
+            "--allowedTools",
+            "mcp__ccd_session_spawn_task,mcp__ccd_session_dismiss_task,"
+            + "mcp__ccd_session_mark_chapter,mcp__ccd_session_mgmt_list_sessions,"
+            + "mcp__ccd_session_mgmt_get_session,mcp__ccd_session_mgmt_get_t",
+        ]
+        s = cmdline_summary(argv)
+        self.assertEqual(s, "claude claude-sonnet-5-5")
+        self.assertNotIn("mcp__ccd", s)
+
+    def test_card_carries_summary_and_it_is_redacted(self):
+        # The summary rides on the card and is rebuilt from the redacted argv,
+        # so a secret-bearing first argument is masked, never leaked.
+        entry = dict(LLAMA, argv=["llama-server", "--api-key", "supersecret"])
+        t = build_tasks({"llama": [entry]}, [])[0]
+        self.assertIn("cmdline_summary", t["process"])
+        self.assertNotIn("supersecret", t["process"]["cmdline_summary"])
 
 
 if __name__ == "__main__":

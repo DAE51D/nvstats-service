@@ -8,7 +8,7 @@ entries); ``build_tasks()`` returns the merged, sorted card list:
     [
       {
         "pid": int,
-        "process": {name, user, unit, cmdline, argv, rss_kb, threads, cpu_pct},
+        "process": {name, user, unit, cmdline, cmdline_summary, argv, rss_kb, threads, cpu_pct},
         "gpu":     {pct, vram_kb, types},
         "task":    {category, engine, title, model, backend, port, alias, flags},
         "style":   {color},
@@ -25,6 +25,8 @@ Secrets are masked on the way out: ``build_tasks`` runs every finished card
 through ``redact_card``, so no consumer ever sees a cleartext secret.
 """
 
+import os
+
 from nvstats_core import MASK, is_secret, redact_argv, redact_value
 
 
@@ -39,6 +41,38 @@ def _is_negative_number(s):
         return True
     except ValueError:
         return False
+
+
+# Cap for the card's one-line command summary (see cmdline_summary).
+_CMDLINE_SUMMARY_CAP = 60
+
+
+def cmdline_summary(argv):
+    """A short, display-only one-liner of a process's command line for the
+    task card: the executable's basename plus its first real (non-flag)
+    argument, capped at ``_CMDLINE_SUMMARY_CAP`` chars with an ellipsis.
+
+    The full argv is still carried in ``process.argv`` / ``process.cmdline``
+    over D-Bus for tools that want it; this is only what the card paints, so
+    an agent harness whose argv is a wall of MCP tool names and settings JSON
+    does not flood the widget. The first non-flag token is usually the model
+    path / config the process was launched with. Flags (leading ``-``) and
+    their values are skipped; a token that is itself a flag is never taken as
+    the summary argument.
+
+    Returns "" for an empty argv. Never raises -- a malformed argv degrades to
+    whatever tokens are present."""
+    argv = [str(a) for a in (argv or []) if a]
+    if not argv:
+        return ""
+    exe = os.path.basename(argv[0]) or argv[0]
+    # First non-flag token after the executable. Skip anything starting with
+    # "-" (a flag or a negative number) so we land on the real argument.
+    arg = next((a for a in argv[1:] if not a.startswith("-")), None)
+    summary = f"{exe} {arg}" if arg else exe
+    if len(summary) > _CMDLINE_SUMMARY_CAP:
+        summary = summary[: _CMDLINE_SUMMARY_CAP - 1] + "…"
+    return summary
 
 
 # Per-engine pinned colors and human labels. Unknown engine keys fall back to
@@ -197,6 +231,7 @@ def _from_llm_entry(entry):
         "user": entry.get("user"),
         "unit": entry.get("unit"),
         "cmdline": entry.get("cmdline", ""),
+        "cmdline_summary": cmdline_summary(entry.get("argv") or []),
         "argv": entry.get("argv") or [],
         "rss_kb": entry.get("rss_kb"),
         "threads": entry.get("threads"),
@@ -225,6 +260,7 @@ def _from_gpu_entry(proc):
         "user": proc.get("user"),
         "unit": proc.get("unit"),
         "cmdline": proc.get("cmdline", ""),
+        "cmdline_summary": cmdline_summary(proc.get("argv") or []),
         "argv": proc.get("argv") or [],
         "rss_kb": proc.get("rss_kb"),
         # gpu_procs entries carry cpu_pct (the _proc_entry shape); threads
@@ -312,9 +348,16 @@ def build_tasks(llm, procs):
             continue
         gpu_card = _from_gpu_entry(proc)
         # The GPU scan's process group wins where it has data; keys the GPU
-        # scan does not carry (threads) keep the LLM entry's value.
+        # scan does not carry (threads) keep the LLM entry's value. An empty
+        # cmdline_summary from the GPU side (no argv there) must not clobber a
+        # good summary the LLM entry already computed -- both scans read the
+        # same /proc/<pid>, so they normally agree anyway.
         card["process"].update(
-            {k: v for k, v in gpu_card["process"].items() if v is not None}
+            {
+                k: v
+                for k, v in gpu_card["process"].items()
+                if v is not None and not (k == "cmdline_summary" and v == "")
+            }
         )
         # Keep a device type the LLM scan asserted (flm -> "npu") even if the
         # GPU scan reports the pid under a different type.
@@ -376,5 +419,10 @@ def redact_card(card):
     redacted_argv = redact_argv(card["process"].get("argv") or [])
     process["argv"] = redacted_argv
     process["cmdline"] = " ".join(redacted_argv)
+    # The summary is rebuilt from the REDACTED argv too: its first non-flag
+    # argument could be a secret-bearing path, and the build-time summary was
+    # computed from the raw argv. Rebuilding keeps the card's one-liner as
+    # secret-free as the rest of the card.
+    process["cmdline_summary"] = cmdline_summary(redacted_argv)
     out["process"] = process
     return out
