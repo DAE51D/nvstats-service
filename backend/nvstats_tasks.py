@@ -129,6 +129,27 @@ IDENTITY_FLAGS = {
     "model-id",
 }
 
+# Agent-harness (Claude Code & friends) options that are NOT model-serving
+# runtime knobs. No LLM server (llama.cpp / ollama / vLLM / SGLang / TGI /
+# Lemonade) uses these; they only show up when an agent harness is itself the
+# monitored process, and they flood the card (`--settings` alone is a 180+ char
+# JSON blob, `--allowedTools` a long comma list). Dropped from `flags` so the
+# card stays about the model, not the harness's plumbing. The full argv still
+# rides over D-Bus in `process.argv`, so nothing is lost -- only the card
+# display. Keys are the canonical (dash-stripped) spelling parse_flags produces.
+HARNESS_FLAGS = {
+    "settings",
+    "allowedTools",
+    "disallowedTools",
+    "permission-mode",
+    "input-format",
+    "output-format",
+    "effort",
+    "plugin-dir",
+    "setting-sources",
+    "allow-dangerously-skip-permissions",
+}
+
 # Per-engine bracket component, in title-precedence order after alias.
 _COMPONENT_KEY = {
     "lemonade": "backend",  # Lemonade titles its backend, not a model file
@@ -144,7 +165,9 @@ def parse_flags(argv):
     ``n-gpu-layers``), keeps every other flag's literal argv spelling with the
     leading dashes stripped. Values are strings exactly as argv presents them.
     Flags whose canonical key is an identity flag are dropped here -- the card
-    builder lifts those into named task fields, never duplicated.
+    builder lifts those into named task fields, never duplicated. Agent-harness
+    options (HARNESS_FLAGS: --settings, --allowedTools, ...) are dropped too --
+    they are plumbing, not model knobs, and would flood the card.
     """
     flags = {}
     i = 1
@@ -168,7 +191,7 @@ def parse_flags(argv):
             i += 1
         else:
             value = None
-        if key not in IDENTITY_FLAGS:
+        if key not in IDENTITY_FLAGS and key not in HARNESS_FLAGS:
             flags[key] = value
         i += 1
     return flags

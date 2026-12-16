@@ -8,6 +8,7 @@ from nvstats_tasks import (
     ENGINE_COLORS,
     ENGINE_LABELS,
     FLAG_ALIASES,
+    HARNESS_FLAGS,
     IDENTITY_FLAGS,
     build_tasks,
     cmdline_summary,
@@ -334,6 +335,66 @@ class FlagTests(unittest.TestCase):
             parse_flags(["eng", "-ngl", "-1", "--temp", "0.7"]),
             {"n-gpu-layers": "-1", "temp": "0.7"},
         )
+
+    def test_harness_flags_dropped(self):
+        # Agent-harness options (Claude Code & friends) are plumbing, not model
+        # knobs: --settings is a 180+ char JSON blob, --allowedTools a long
+        # comma list. They are dropped from flags so the card stays about the
+        # model. The full argv still rides over D-Bus.
+        settings_blob = '{"deniedMcpServers": [{"serverName": "Claude Browser"}]}'
+        argv = [
+            "claude",
+            "--model",
+            "claude-sonnet-5-5",
+            "--settings",
+            settings_blob,
+            "--allowedTools",
+            "mcp__ccd_session_spawn_task,mcp__ccd_session_dismiss_task",
+            "--disallowedTools",
+            "Edit(./**)",
+            "--permission-mode",
+            "auto",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--effort",
+            "medium",
+            "--plugin-dir",
+            "/home/x/.claude/plugins/y",
+            "--setting-sources",
+            "user,project,local",
+            "--allow-dangerously-skip-permissions",
+        ]
+        flags = parse_flags(argv)
+        # --model is an identity flag (lifted to a named field), so flags is
+        # empty: every harness option is dropped, nothing else survives.
+        self.assertEqual(flags, {})
+        for name in HARNESS_FLAGS:
+            self.assertNotIn(name, flags)
+
+    def test_harness_denylist_does_not_eat_real_knobs(self):
+        # A real LLM server's knobs are untouched by the harness denylist.
+        argv = [
+            "llama-server",
+            "-c",
+            "4096",
+            "-np",
+            "2",
+            "--flash-attn",
+            "--temp",
+            "0.7",
+        ]
+        self.assertEqual(
+            parse_flags(argv),
+            {"ctx-size": "4096", "parallel": "2", "flash-attn": None, "temp": "0.7"},
+        )
+
+    def test_harness_flag_with_inline_value_dropped(self):
+        # The denylist keys on the canonical spelling, so the inline `=` form
+        # (--settings=...) is dropped too, not just the space-separated form.
+        self.assertEqual(parse_flags(["claude", '--settings={"a":1}']), {})
+        self.assertEqual(parse_flags(["claude", "--allowedTools=a,b"]), {})
 
 
 class SortTests(unittest.TestCase):
