@@ -364,7 +364,9 @@ def redact_value(v):
 
 def redact_argv(argv):
     """Mask the value of options that look like they carry a secret
-    (--api-key X, --token=X, ...). Everything else stays readable."""
+    (--api-key X, --token=X, ...), and any positional/inline value that
+    itself carries a secret keyword (--alias auth-token=abc, a bare
+    path containing "key"). Everything else stays readable."""
     out, mask_next = [], False
     for a in argv:
         if mask_next and not a.startswith("-"):
@@ -373,13 +375,25 @@ def redact_argv(argv):
             continue
         mask_next = False
         if a.startswith("-"):
-            name, eq, _ = a.partition("=")
+            name, eq, inline = a.partition("=")
             if is_secret(name):
                 if eq:
                     out.append(name + "=" + MASK)
                 else:
                     out.append(a)
                     mask_next = True
+                continue
+            # An option whose VALUE carries a secret keyword (--alias
+            # auth-token=abc): mask the inline value even though the option
+            # name itself is clean.
+            if eq and is_secret(inline):
+                out.append(name + "=" + MASK)
+                continue
+        else:
+            # A positional value (or the value after a masked option) that
+            # carries a secret keyword is masked too.
+            if is_secret(a):
+                out.append(MASK)
                 continue
         out.append(a)
     return out

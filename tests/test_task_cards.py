@@ -10,6 +10,7 @@ from nvstats_tasks import (
     FLAG_ALIASES,
     IDENTITY_FLAGS,
     build_tasks,
+    cmdline_summary,
     parse_flags,
     redact_card,
     resolve_title,
@@ -79,7 +80,17 @@ class MergeTests(unittest.TestCase):
         t = build_tasks({"llama": [LLAMA]}, [])[0]
         self.assertEqual(
             set(t["process"]),
-            {"name", "user", "unit", "cmdline", "argv", "rss_kb", "threads", "cpu_pct"},
+            {
+                "name",
+                "user",
+                "unit",
+                "cmdline",
+                "cmdline_summary",
+                "argv",
+                "rss_kb",
+                "threads",
+                "cpu_pct",
+            },
         )
         self.assertEqual(t["process"]["argv"], ["llama-server", "-m", "m.gguf"])
 
@@ -154,6 +165,21 @@ class OllamaServeTests(unittest.TestCase):
             model="m:latest",
         )
         self.assertEqual(len(build_tasks({"ollama": [entry]}, [])), 1)
+
+    def test_bare_ollama_serve_excluded_from_gpu_scan_too(self):
+        # Copilot review fix: a bare `ollama serve` pid that ALSO appears in
+        # the GPU scan must not be re-added as a gpu-category card. The LLM
+        # pass records the pid as excluded; the GPU pass honours it.
+        entry = dict(
+            LLAMA,
+            engine="ollama",
+            name="ollama",
+            argv=["ollama", "serve"],
+            model=None,
+            port=None,
+        )
+        gpu = dict(GPU, pid=entry["pid"], name="ollama", argv=["ollama", "serve"])
+        self.assertEqual(build_tasks({"ollama": [entry]}, [gpu]), [])
 
 
 class TitleTests(unittest.TestCase):
@@ -296,6 +322,19 @@ class FlagTests(unittest.TestCase):
         # client rendering of `--flash-attn` with nothing after it.
         self.assertEqual(parse_flags(["eng", "--check"]), {"check": None})
 
+    def test_negative_numeric_value_preserved(self):
+        # A leading-dash token that is a negative number (-ngl -1) is the
+        # flag's value, not the next option. Copilot review fix.
+        self.assertEqual(parse_flags(["eng", "-ngl", "-1"]), {"n-gpu-layers": "-1"})
+        self.assertEqual(
+            parse_flags(["eng", "--n-gpu-layers", "-1"]), {"n-gpu-layers": "-1"}
+        )
+        # A real option after a negative number still starts a new flag.
+        self.assertEqual(
+            parse_flags(["eng", "-ngl", "-1", "--temp", "0.7"]),
+            {"n-gpu-layers": "-1", "temp": "0.7"},
+        )
+
 
 class SortTests(unittest.TestCase):
     def test_sort_llm_first_vram_desc(self):
@@ -410,6 +449,27 @@ class RedactCardTests(unittest.TestCase):
         once = redact_card(c)
         self.assertEqual(redact_card(once), once)
 
+    def test_masks_inline_value_carrying_secret_keyword(self):
+        # Copilot review fix: an option whose VALUE carries a secret keyword
+        # (--alias auth-token=abc) is masked even though the option name is
+        # clean, and a bare positional value carrying a keyword is masked too.
+        c = self.card(
+            argv=["llama-server", "--alias", "auth-token=abc", "/models/key-file.gguf"]
+        )
+        c["process"]["argv"] = [
+            "llama-server",
+            "--alias",
+            "auth-token=abc",
+            "/models/key-file.gguf",
+        ]
+        c["process"]["cmdline"] = " ".join(c["process"]["argv"])
+        r = redact_card(c)
+        argv = r["process"]["argv"]
+        self.assertNotIn("auth-token=abc", " ".join(argv))
+        self.assertNotIn("key-file", " ".join(argv))
+        self.assertIn("--alias", argv)
+        self.assertIn("***", argv)
+
 
 class RedactionHookTests(unittest.TestCase):
     def test_build_tasks_output_is_redacted_end_to_end(self):
@@ -474,6 +534,144 @@ class TitleRedactionAndNpuMerge(unittest.TestCase):
         card = build_tasks({"flm": [e]}, [proc])[0]
         self.assertIn("npu", card["gpu"]["types"])
         self.assertIn("compute", card["gpu"]["types"])
+
+    def test_duplicate_gpu_rows_coalesced(self):
+        # Copilot review fix: the sampler appends NPU rows after GPU rows, so
+        # a pid using both devices can appear twice in `procs`. build_tasks
+        # coalesces them: union the device types, keep the higher vram.
+        gpu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["compute"],
+            "vram_kb": 100,
+            "gpu_pct": 5.0,
+        }
+        npu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["npu"],
+            "vram_kb": 50,
+            "gpu_pct": 1.0,
+        }
+        tasks = build_tasks({}, [gpu_row, npu_row])
+        self.assertEqual(len(tasks), 1)
+        t = tasks[0]
+        self.assertIn("compute", t["gpu"]["types"])
+        self.assertIn("npu", t["gpu"]["types"])
+        self.assertEqual(t["gpu"]["vram_kb"], 100)  # higher vram kept
+
+    def test_coalesce_keeps_utilization_independent_of_vram(self):
+        # Copilot review fix: a higher-vram row with a MISSING utilization must
+        # not discard the only available reading from a lower-vram row.
+        gpu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["compute"],
+            "vram_kb": 100,
+            "gpu_pct": None,
+        }
+        npu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["npu"],
+            "vram_kb": 50,
+            "gpu_pct": 100.0,
+        }
+        t = build_tasks({}, [gpu_row, npu_row])[0]
+        self.assertEqual(t["gpu"]["vram_kb"], 100)  # higher vram still wins
+        self.assertEqual(t["gpu"]["pct"], 100.0)  # but the reading survives
+
+    def test_coalesce_zero_vram_row_does_not_overwrite_active_utilization(self):
+        # Copilot review fix: a higher-vram row reporting ZERO utilization must
+        # not overwrite an active device's reading. Zero is a real reading, so
+        # it is kept when present; a None (missing) reading is what gets filled.
+        gpu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["compute"],
+            "vram_kb": 10,
+            "gpu_pct": 80.0,
+        }
+        npu_row = {
+            "pid": 7,
+            "name": "x",
+            "argv": ["x"],
+            "type": ["npu"],
+            "vram_kb": 99,
+            "gpu_pct": 0.0,
+        }
+        t = build_tasks({}, [gpu_row, npu_row])[0]
+        self.assertEqual(t["gpu"]["vram_kb"], 99)  # higher vram wins
+        self.assertEqual(t["gpu"]["pct"], 80.0)  # active reading preserved
+
+
+class CmdlineSummary(unittest.TestCase):
+    def test_exe_plus_first_real_arg(self):
+        argv = ["/usr/bin/llama-server", "-m", "/models/qwen.gguf", "--port", "8080"]
+        self.assertEqual(cmdline_summary(argv), "llama-server /models/qwen.gguf")
+
+    def test_first_non_flag_token_is_the_argument(self):
+        # Best-effort: the first token not starting with "-" is taken as the
+        # argument. A flag's value (0.0.0.0) is indistinguishable from a real
+        # arg without full flag parsing, so it can be picked -- that is an
+        # acceptable trade for a one-line summary.
+        argv = ["llama-server", "--host", "0.0.0.0", "-c", "4096", "model.gguf"]
+        self.assertEqual(cmdline_summary(argv), "llama-server 0.0.0.0")
+
+    def test_leading_flags_before_the_real_arg(self):
+        # When the argv starts with bare flags (no values), the first real
+        # argument after them is picked.
+        argv = ["llama-server", "--flash-attn", "--no-mmap", "model.gguf"]
+        self.assertEqual(cmdline_summary(argv), "llama-server model.gguf")
+
+    def test_exe_only_when_no_argument(self):
+        self.assertEqual(
+            cmdline_summary(["llama-server", "--flash-attn"]), "llama-server"
+        )
+
+    def test_empty_argv_is_empty_string(self):
+        self.assertEqual(cmdline_summary([]), "")
+        self.assertEqual(cmdline_summary(None), "")
+
+    def test_negative_number_is_not_the_argument(self):
+        # -1 is a flag value, not a real argument; skip it.
+        argv = ["llama-server", "-ngl", "-1", "model.gguf"]
+        self.assertEqual(cmdline_summary(argv), "llama-server model.gguf")
+
+    def test_long_summary_is_capped_with_ellipsis(self):
+        long_arg = "/a/" + "b" * 100
+        s = cmdline_summary(["exe", long_arg])
+        self.assertLessEqual(len(s), 60)
+        self.assertTrue(s.endswith("…"))
+
+    def test_agent_harness_argv_does_not_flood(self):
+        # The real case that prompted this: an agent harness whose argv is a
+        # wall of MCP tool names. The summary stays short.
+        argv = [
+            "/home/dae51d/.claude/local/node_modules/.bin/claude",
+            "--model",
+            "claude-sonnet-5-5",
+            "--allowedTools",
+            "mcp__ccd_session_spawn_task,mcp__ccd_session_dismiss_task,"
+            + "mcp__ccd_session_mark_chapter,mcp__ccd_session_mgmt_list_sessions,"
+            + "mcp__ccd_session_mgmt_get_session,mcp__ccd_session_mgmt_get_t",
+        ]
+        s = cmdline_summary(argv)
+        self.assertEqual(s, "claude claude-sonnet-5-5")
+        self.assertNotIn("mcp__ccd", s)
+
+    def test_card_carries_summary_and_it_is_redacted(self):
+        # The summary rides on the card and is rebuilt from the redacted argv,
+        # so a secret-bearing first argument is masked, never leaked.
+        entry = dict(LLAMA, argv=["llama-server", "--api-key", "supersecret"])
+        t = build_tasks({"llama": [entry]}, [])[0]
+        self.assertIn("cmdline_summary", t["process"])
+        self.assertNotIn("supersecret", t["process"]["cmdline_summary"])
 
 
 if __name__ == "__main__":
